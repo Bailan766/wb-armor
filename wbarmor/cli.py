@@ -6,7 +6,7 @@ import json
 import sys
 import time
 
-from . import core
+from . import core, doctor
 
 
 def cmd_status(_a) -> int:
@@ -54,10 +54,6 @@ def cmd_inject(a) -> int:
 def cmd_models(a) -> int:
     items = core.models_from_bridge()
     cur = core.default_model()
-    if a.bundled:
-        ok, msg = core.reset_payload()
-        print(("OK " if ok else "FAIL ") + msg)
-        return 0 if ok else 1
     if a.set:
         ok, msg = core.set_default_model(a.set)
         print(("OK " if ok else "FAIL ") + msg)
@@ -98,6 +94,20 @@ def cmd_sync_catalog(_a) -> int:
     for line in lines:
         print(line)
     return 0 if ok else 1
+
+
+def cmd_doctor(a) -> int:
+    report = doctor.run(core)
+    if a.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        for line in doctor.format_report(report):
+            print(line)
+    if report["overall"] == "fail":
+        return 1
+    if a.strict and report["overall"] == "warn":
+        return 1
+    return 0
 
 
 def cmd_probe(_a) -> int:
@@ -224,6 +234,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     asub.add_parser("sync-catalog").set_defaults(fn=cmd_sync_catalog)
     asub.add_parser("probe").set_defaults(fn=cmd_probe)
+
+    dc = asub.add_parser("doctor", help="全链路自检：端口/health/token/catalog/payload/工具链")
+    dc.add_argument("--json", action="store_true", help="输出 JSON 报告")
+    dc.add_argument("--strict", action="store_true", help="warn 也返回非零退出码")
+    dc.set_defaults(fn=cmd_doctor)
 
     pl = asub.add_parser("payload")
     pl.add_argument("--set", default="")
