@@ -42,7 +42,9 @@ attic\              归档：一次性 _patch_/_sync_ 脚本、旧 repair/fix-wi
 | `open codex\|dsh [--profile P]` | 启动客户端；`desktop` 走应用本体 |
 | `logs [--tail N] [--comp NAME]` | 合并查看 JSONL 日志 |
 
-其余低频动作（token / inject / models / armor / probe / payload / tasks / token-browser / sync-catalog）统一挂在 `python -m wbarmor adv <cmd>` 下，一级命令面不再增长。
+其余低频动作（token / inject / models / armor / probe / payload / tasks / token-browser / sync-catalog / doctor）统一挂在 `python -m wbarmor adv <cmd>` 下，一级命令面不再增长。
+
+链路不对劲先自检：`python -m wbarmor adv doctor` 一次查端口、bridge health、token 剩余天数、catalog、payload 与工具链，每项失败都带修复命令；`--json` 出机器可读报告，`--strict` 让 warn 也返回非零退出码（挂计划任务/脚本用）。
 
 Codex 链路才需要的 4097：`$env:WB_CODEX=1; python -m wbarmor start`。
 
