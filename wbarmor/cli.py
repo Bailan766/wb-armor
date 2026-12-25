@@ -6,7 +6,7 @@ import json
 import sys
 import time
 
-from . import core, doctor
+from . import core, doctor, setup as setup_mod
 
 
 def cmd_status(_a) -> int:
@@ -108,6 +108,14 @@ def cmd_doctor(a) -> int:
     if a.strict and report["overall"] == "warn":
         return 1
     return 0
+
+
+def cmd_setup(a) -> int:
+    ok, lines = setup_mod.run(core, check_only=a.check,
+                              skip_login=a.skip_login, no_start=a.no_start)
+    for line in lines:
+        print(line)
+    return 0 if ok else 1
 
 
 def cmd_probe(_a) -> int:
@@ -239,6 +247,12 @@ def build_parser() -> argparse.ArgumentParser:
     dc.add_argument("--json", action="store_true", help="输出 JSON 报告")
     dc.add_argument("--strict", action="store_true", help="warn 也返回非零退出码")
     dc.set_defaults(fn=cmd_doctor)
+
+    su = asub.add_parser("setup", help="一键安装：依赖检测/双线登录引导/生成配置/启动/自检")
+    su.add_argument("--check", action="store_true", help="只看计划不执行")
+    su.add_argument("--skip-login", action="store_true", help="跳过登录引导")
+    su.add_argument("--no-start", action="store_true", help="只装依赖+生成配置，不启动")
+    su.set_defaults(fn=cmd_setup)
 
     pl = asub.add_parser("payload")
     pl.add_argument("--set", default="")

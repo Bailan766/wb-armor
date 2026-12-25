@@ -3,6 +3,10 @@
 WorkBuddy / CodeBuddy 本地反代 + 破甲 + 多源路由，供 Codex 与 DeepSeek Harness 使用。
 只保留重构后的 **内核 + CLI + 单文件 GUI**；旧面板、旧探针、旧入口已全部删除。
 
+## 一键安装（纯净环境，没装过也能跑）
+
+双击仓库根目录 **`一键安装.cmd`**：winget 自动装 Python 3.12 / Node LTS（已装则跳过）→ bootstrap venv 与反代依赖 → 引导国际版/国内版双线登录（浏览器完成，一条没登录只 warn）→ 生成 Codex/DSH 配置 → 启动双线 → doctor 自检收尾。等价命令：`powershell -File scripts\setup.ps1`（`-Check` 只看计划，`-SkipLogin`/`-NoStart` 可选）；已有 Python/Node 时也可直接 `python -m wbarmor adv setup`。
+
 ## 一分钟上手
 
 ```powershell
