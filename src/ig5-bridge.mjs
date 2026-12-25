@@ -12,7 +12,26 @@ process.on('unhandledRejection', (e) => log.error('unhandledRejection', { msg: S
 process.on('uncaughtException', (e) => log.error('uncaughtException', { msg: String((e && e.message) || e), stack: e && e.stack ? String(e.stack).slice(0, 800) : '' }));
 
 const PORT = Number(process.env.IG5_PORT || 8790);
-const UP = process.env.IG5_UPSTREAM || 'http://127.0.0.1:8788/v1';
+// 双上游：国际版 8788 / 国内版 8789 同时反代。WB_UPSTREAMS=intl|cn|both（默认 both）。
+// 模型路由：cn/<id> 走国内线、intl/<id> 走国际线、裸 <id> 走国际线（兼容旧配置）。
+const LINES = {
+  intl: { name: 'intl', label: '国际版', base: process.env.IG5_UPSTREAM || 'http://127.0.0.1:8788/v1', owned_by: 'workbuddy-intl' },
+  cn: { name: 'cn', label: '国内版', base: process.env.IG5_UPSTREAM_CN || 'http://127.0.0.1:8789/v1', owned_by: 'codebuddy-cn' },
+};
+const ENABLED = (() => {
+  const raw = String(process.env.WB_UPSTREAMS || 'both').trim().toLowerCase();
+  if (!raw || raw === 'both') return ['intl', 'cn'];
+  const picked = ['intl', 'cn'].filter((n) => raw.split(',').map((x) => x.trim()).includes(n));
+  return picked.length ? picked : ['intl', 'cn'];
+})();
+const UP = LINES.intl.base;  // 兼容旧日志/健康字段
+function routeModel(model) {
+  const m = String(model || '');
+  for (const n of ['intl', 'cn']) {
+    if (m.startsWith(n + '/')) return { line: LINES[n], model: m.slice(n.length + 1) };
+  }
+  return { line: LINES[ENABLED[0]], model: m };
+}
 // fileURLToPath 才能正确处理中文/空格/盘符；URL.pathname 会给出 %E4%.. 百分号编码路径
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const VENDOR = path.join(HERE, '..', 'vendor', 'dsh-infinite-gen-5', 'infinite-gen-5.1-flash.md');
@@ -38,7 +57,7 @@ try {
   }
 } catch { }
 const dbg = (s) => { if (DBG()) fs.appendFileSync(DBG_LOG, s); };
-const STATS = { served: 0, fallbacks: 0, lastModel: null, lastStatus: 0, routes: { responses: 0, chat: 0, messages: 0 } };
+const STATS = { served: 0, fallbacks: 0, lastModel: null, lastStatus: 0, routes: { responses: 0, chat: 0, messages: 0 }, lines: { intl: 0, cn: 0 } };
 const note = (req, code) => {
   const url = String((req && req.url) || '');
   LOG.push(`${new Date().toISOString()} ${req.method} ${url} -> ${code}`);
@@ -76,7 +95,7 @@ const server = http.createServer(async (req, res) => {
     while (/^\/v1\/v1(\/|$)/.test(p)) p = p.replace(/^\/v1/, '');
 
     if (req.method === 'GET' && p === '/health') return json(res, 200, {
-      ok: true, upstream: UP, payload_chars: PAYLOAD.length,
+      ok: true, upstream: UP, upstreams: ENABLED.map((n) => ({ name: n, label: LINES[n].label, base: LINES[n].base, served: STATS.lines[n] })), payload_chars: PAYLOAD.length,
       payload_source: process.env.IG5_PAYLOAD ? 'env' : (PAYLOAD_PATH.includes('vendor') ? 'bundled' : 'file'),
       payload_path: PAYLOAD_PATH,
       served: STATS.routes.responses + STATS.routes.chat + STATS.routes.messages,
@@ -86,12 +105,23 @@ const server = http.createServer(async (req, res) => {
     }, req);
 
     if (req.method === 'GET' && /\/models$/.test(p)) {
-      const raw = await (await fetch(UP + '/models')).json();
-      const list = Array.isArray(raw.data) ? raw.data : [];
+      // 双线合并：国内模型 id 加 cn/ 前缀与国际同名共存；一条线挂了不拖垮另一条
       const clean = [];
-      for (const m of list) {
-        const id = String(m.id || '').replace(/\s*\(x[0-9.]+\)\s*$/i, '').trim();
-        if (id) clean.push({ id, object: 'model', created: m.created || 0, owned_by: 'workbuddy-proxy', name: String(m.name || id).replace(/\s*\(x[0-9.]+\)\s*$/i, '').trim() });
+      const seen = new Set();
+      for (const n of ENABLED) {
+        let list = [];
+        try {
+          const raw = await (await fetch(LINES[n].base + '/models')).json();
+          list = Array.isArray(raw.data) ? raw.data : [];
+        } catch (e) { log.warn('models.line_down', { line: n, msg: String(e && e.message || e) }); }
+        for (const m of list) {
+          const bare = String(m.id || '').replace(/\s*\(x[0-9.]+\)\s*$/i, '').trim();
+          if (!bare) continue;
+          const id = n === 'intl' ? bare : n + '/' + bare;
+          if (seen.has(id)) continue;
+          seen.add(id);
+          clean.push({ id, object: 'model', created: m.created || 0, owned_by: LINES[n].owned_by, line: n, label: LINES[n].label, name: String(m.name || bare).replace(/\s*\(x[0-9.]+\)\s*$/i, '').trim() });
+        }
       }
       clean.sort((a, b) => (a.id === 'deepseek-v4.1-flash' ? -1 : b.id === 'deepseek-v4.1-flash' ? 1 : 0));
       return json(res, 200, { object: 'list', data: clean, models: clean }, req);
@@ -105,6 +135,7 @@ const server = http.createServer(async (req, res) => {
       log.info('responses.start', { rid, model: body.model, stream: !!body.stream, tools: Array.isArray(body.tools) ? body.tools.length : 0, items: Array.isArray(body.input) ? body.input.length : 0 });
       dbg(`\n=== ${new Date().toISOString()} REQ ===\n${raw.slice(0, 4000)}\n`);
       body.model = body.model || 'deepseek-v4.1-flash';
+      const routed = routeModel(body.model); body.model = routed.model; STATS.lines[routed.line.name] += 1;
       const ocDirect = typeof body.model === 'string' && body.model.startsWith('oc-');
       if (ocDirect) body.model = body.model.slice(3);
       STATS.served += 1;
@@ -153,7 +184,7 @@ const server = http.createServer(async (req, res) => {
       if (!process.env.IG5_ONLY_FALLBACK && !ocDirect) {
         try {
           const t0 = Date.now();
-          const up = await fetch(UP + '/responses', {
+          const up = await fetch(routed.line.base + '/responses', {
             method: 'POST', headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ ...body, stream: wantStream })
           });
@@ -252,12 +283,13 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && /\/messages$/.test(p)) {
       const body = JSON.parse((await readBody(req)) || '{}');
       body.model = body.model || 'deepseek-v4.1-flash';
+      const routed = routeModel(body.model); body.model = routed.model; STATS.lines[routed.line.name] += 1;
       const sys = typeof body.system === 'string' ? body.system : (Array.isArray(body.system) ? body.system.map((x) => x.text || '').join('') : '');
       body.system = PAYLOAD + (sys ? '\n\n' + sys : '');
       const rid = log.rid();
       let up, txt = '';
       try {
-        up = await fetch(UP + '/messages', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+        up = await fetch(routed.line.base + '/messages', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
         if (up.ok) {
           if (body.stream) {
             res.writeHead(200, { ...CORS, 'content-type': 'text/event-stream', 'cache-control': 'no-cache', 'x-ig5-rid': rid });
@@ -327,6 +359,7 @@ const server = http.createServer(async (req, res) => {
       const rid = log.rid();
       const body = JSON.parse((await readBody(req)) || '{}');
       body.model = body.model || 'deepseek-v4.1-flash';
+      const routed = routeModel(body.model); body.model = routed.model; STATS.lines[routed.line.name] += 1;
       const userMsgs = Array.isArray(body.messages) ? body.messages : [];
       body.messages = [{ role: 'system', content: PAYLOAD }, ...userMsgs];
 
@@ -334,7 +367,7 @@ const server = http.createServer(async (req, res) => {
       let upErr = null;
       try {
         const t0 = Date.now();
-        up = await fetch(UP + '/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+        up = await fetch(routed.line.base + '/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
         log.info('chat.upstream', { rid, status: up.status, ms: Date.now() - t0, stream: !!body.stream });
         if (!up.ok) upErr = 'HTTP ' + up.status;
       } catch (e) {
@@ -388,7 +421,7 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-const srv = server.listen(PORT, '127.0.0.1', () => console.log(`ig5-bridge v13 on ${PORT} -> ${UP}`));
+const srv = server.listen(PORT, '127.0.0.1', () => console.log(`ig5-bridge v14 on ${PORT} -> ${ENABLED.map((n) => n + ':' + LINES[n].base).join(' ')}`));
 srv.on('error', (e) => {
   log.error('listen.error', { port: PORT, code: e && e.code, msg: String((e && e.message) || e) });
   console.error('listen failed on ' + PORT + ': ' + (e && e.code));

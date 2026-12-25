@@ -1,6 +1,6 @@
 {
   "name": "wb-armor",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "private": true,
   "description": "WorkBuddy / CodeBuddy reverse proxy + prompt-armor removal + multi-source OpenAI-compatible router for Codex & DeepSeek Harness (local, own assets only).",
   "type": "module",

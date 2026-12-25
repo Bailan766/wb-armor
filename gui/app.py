@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from wbarmor import core  # noqa: E402
+from wbarmor import core, upstreams  # noqa: E402
 
 
 class App(tk.Tk):
@@ -101,10 +101,20 @@ class App(tk.Tk):
         mid = ttk.Frame(self, padding=(10, 4))
         mid.pack(fill="both", expand=False)
 
-        port_box = ttk.LabelFrame(mid, text="端口", padding=6)
+        port_box = ttk.LabelFrame(mid, text="端口 / 双线", padding=6)
         port_box.pack(side="left", fill="y")
+        # 双线开关：一行两个勾选，改完需重启服务生效（写 WB_UPSTREAMS 环境变量）
+        sw = ttk.Frame(port_box)
+        sw.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 4))
+        enabled_names = {u.name for u in upstreams.enabled()}
+        self.line_vars = {}
+        for u in upstreams.ALL:
+            var = tk.BooleanVar(value=u.name in enabled_names)
+            self.line_vars[u.name] = var
+            ttk.Checkbutton(sw, text="%s %d" % (u.label, u.port), variable=var,
+                            command=self.on_line_switch).pack(side="left", padx=2)
         self.port_labels: dict[str, ttk.Label] = {}
-        for i, (p, role) in enumerate(core.PORTS.items()):
+        for i, (p, role) in enumerate(core.PORTS.items(), start=1):
             ttk.Label(port_box, text="%s %s" % (p, role), width=18).grid(row=i, column=0, sticky="w")
             lb = ttk.Label(port_box, text="?", width=8)
             lb.grid(row=i, column=1, sticky="w")
@@ -200,6 +210,14 @@ class App(tk.Tk):
                 h.get("ok"), h.get("served"), h.get("fallbacks"), st.get("model") or "(unset)")]
         self.bg(work)
 
+    def on_line_switch(self) -> None:
+        picked = [n for n, v in self.line_vars.items() if v.get()]
+        if not picked:  # 至少留一条
+            self.line_vars["intl"].set(True)
+            picked = ["intl"]
+        os.environ["WB_UPSTREAMS"] = "both" if len(picked) == 2 else picked[0]
+        self.say("双线开关 WB_UPSTREAMS=%s（点「停止」再「启动」生效）" % os.environ["WB_UPSTREAMS"])
+
     def refresh_models(self) -> None:
         def work():
             items = core.models_from_bridge()
@@ -215,7 +233,8 @@ class App(tk.Tk):
         self.model_list.delete(0, "end")
         cur = core.default_model()
         for i, it in enumerate(items):
-            self.model_list.insert("end", it["id"] + (("  · " + it["owned_by"]) if it.get("owned_by") else ""))
+            tag = {"intl": "[国际] ", "cn": "[国内] "}.get(it.get("line") or "", "")
+            self.model_list.insert("end", tag + it["id"])
             if it["id"] == cur:
                 self.model_list.selection_clear(0, "end")
                 self.model_list.selection_set(i)
@@ -340,7 +359,7 @@ class App(tk.Tk):
             messagebox.showinfo("设为默认", "先在模型列表里点一个")
             return
         idx = sel[0]
-        model = self.models[idx]["id"] if idx < len(self.models) else self.model_list.get(idx).split("  ")[0]
+        model = self.models[idx]["id"] if idx < len(self.models) else self.model_list.get(idx).split("] ")[-1]
         ok, msg = core.set_default_model(model)
         self.say(("OK " if ok else "FAIL ") + msg)
         self.cur_model.configure(text="默认: %s" % model)

@@ -1,4 +1,5 @@
-# start-all.ps1 - bring up 8788 (proxy) -> 4097 (opencode serve) -> 8792 (free shim) -> 8790 (IG5 bridge)
+# start-all.ps1 - bring up 8788 (intl proxy) + 8789 (cn proxy) -> 4097 -> 8792 -> 8790 (IG5 bridge)
+# WB_UPSTREAMS=intl|cn|both（默认 both）控制起哪条线
 # Every attempt writes JSONL into logs\launcher.log and per-service stdout/stderr into logs\<port>.out.log|.err.log
 
 $ErrorActionPreference = 'SilentlyContinue'
@@ -15,7 +16,7 @@ New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 Set-Location -LiteralPath $R
 
 function Up([int]$p) { [bool](Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue) }
-function PortMap { (@(8788, 4097, 8792, 8790) | ForEach-Object { "" + $_ + "=" + [int](Up $_) }) -join ' ' }
+function PortMap { (@(8788, 8789, 4097, 8792, 8790) | ForEach-Object { "" + $_ + "=" + [int](Up $_) }) -join ' ' }
 function OutLog([int]$p) { Join-Path $LogDir ("" + $p + ".out.log") }
 function ErrLog([int]$p) { Join-Path $LogDir ("" + $p + ".err.log") }
 
@@ -48,6 +49,23 @@ if (-not (Up 8788) -and (Test-Path $PY)) {
   )
   Start-Sleep -Milliseconds 1500
   Write-Log -Comp launcher -Level (if_ok (Up 8788)) -Msg 'start.8788' -Extra @{ up = [int](Up 8788) }
+}
+
+
+# 8789 国内版 proxy（WB_UPSTREAMS=intl 时跳过；没国内 session 也照起，doctor 会 warn）
+$upstreams = if ($env:WB_UPSTREAMS) { $env:WB_UPSTREAMS.ToLower() } else { 'both' }
+if ($upstreams -ne 'intl' -and -not (Up 8789) -and (Test-Path $PY)) {
+  Start-Process -FilePath $PY -WindowStyle Hidden -WorkingDirectory (Join-Path $GW 'server') `
+    -RedirectStandardOutput (OutLog 8789) -RedirectStandardError (ErrLog 8789) `
+    -ArgumentList @(
+    'codebuddy_proxy.py', '--port', '8789',
+    '--endpoint', 'https://copilot.tencent.com',
+    '--platform', 'VSCode',
+    '--session-file', (Q (Join-Path $env:USERPROFILE '.codebuddy-session.json')),
+    '--log-file', (Q (Join-Path $GW 'logs\proxy-cn.jsonl'))
+  )
+  Start-Sleep -Milliseconds 1500
+  Write-Log -Comp launcher -Level (if_ok (Up 8789)) -Msg 'start.8789' -Extra @{ up = [int](Up 8789) }
 }
 
 # 4097 opencode serve：只有 Codex 链路需要，默认不起（$env:WB_CODEX=1 才拉）
@@ -112,4 +130,4 @@ foreach ($spec in @(@{ p = 8792; f = 'src\opencode-bridge.mjs' }, @{ p = 8790; f
 
 $map = PortMap
 Write-Log -Comp launcher -Level (if_ok ($map -notmatch '=0')) -Msg 'start-all.done' -Extra @{ ports = $map }
-foreach ($p in 8788, 4097, 8792, 8790) { "port $p => " + (Up $p) }
+foreach ($p in 8788, 8789, 4097, 8792, 8790) { "port $p => " + (Up $p) }
