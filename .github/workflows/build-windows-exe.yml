@@ -1,0 +1,74 @@
+name: Build Windows exe
+
+on:
+  push:
+    branches: [feat/build-windows-exe]
+    paths: [".github/workflows/build-windows-exe.yml", "packaging/**"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build from and upload to"
+        default: "v1.3.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout packaging tools
+        uses: actions/checkout@v4
+        with:
+          path: tools
+      - name: Checkout release tag (app payload)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || 'v1.3.0' }}
+          path: app
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build payload zip and exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -c @'
+          import zipfile
+          from pathlib import Path
+          app = Path("app")
+          include_dirs = ["gui", "wbarmor", "scripts", "src", "gw", "lib", "config", "vendor"]
+          include_files = ["package.json", "README.md", "LICENSE", "启动.cmd", "一键安装.cmd", "一键打开Codex.cmd"]
+          skip = {"__pycache__", "logs", "browser-profile", ".git", "node_modules", ".venv"}
+          with zipfile.ZipFile("tools/packaging/payload.zip", "w", zipfile.ZIP_DEFLATED) as zf:
+              for d in include_dirs:
+                  for p in sorted((app / d).rglob("*")):
+                      if p.is_file() and not (set(p.parts) & skip) and p.suffix != ".pyc":
+                          zf.write(p, p.relative_to(app).as_posix())
+              for f in include_files:
+                  p = app / f
+                  if p.exists():
+                      zf.write(p, f)
+          print("payload ok")
+          '@
+          pip install --quiet pyinstaller
+          pyinstaller --noconfirm --onefile --windowed --name "wb-armor-${{ inputs.tag || 'v1.3.0' }}" --add-data "tools/packaging/payload.zip;." --distpath dist --workpath build --specpath build tools/packaging/launcher.py
+          Get-ChildItem dist
+      - name: Smoke test exe (extract only)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exe = Get-ChildItem dist\*.exe | Select-Object -First 1
+          $p = Start-Process $exe.FullName -ArgumentList "--selftest" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "selftest exit $($p.ExitCode)" }
+          $marker = Join-Path $env:LOCALAPPDATA "wb-armor\${{ inputs.tag || 'v1.3.0' }}\selftest.txt"
+          if ((Get-Content $marker -Raw).Trim() -ne "ok") { throw "selftest marker not ok" }
+      - name: Upload to Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exe = Get-ChildItem dist\*.exe | Select-Object -First 1
+          gh release upload "${{ inputs.tag || 'v1.3.0' }}" $exe.FullName --clobber --repo "${{ github.repository }}"
+          gh release view "${{ inputs.tag || 'v1.3.0' }}" --repo "${{ github.repository }}" --json assets --jq ".assets[].name"
