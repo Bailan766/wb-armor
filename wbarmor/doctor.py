@@ -49,6 +49,16 @@ def evaluate(snap: dict) -> list[dict]:
                           "no ok response" if bridge_up else "bridge down, skipped",
                           "python -m wbarmor logs --comp ig5 --tail 20"))
 
+    for line in snap.get("upstreams") or []:
+        name = "upstream %s (%s %s)" % (line.get("name"), line.get("label"), line.get("port"))
+        if not line.get("session_exists"):
+            out.append(_check(name, WARN, "session missing: %s" % line.get("session_name"),
+                              "登录%s后重试，或 WB_UPSTREAMS 只开已登录的那条" % line.get("label")))
+        elif not line.get("up"):
+            out.append(_check(name, FAIL, "proxy down", "python -m wbarmor start"))
+        else:
+            out.append(_check(name, PASS, "up, endpoint %s" % line.get("endpoint")))
+
     sess = snap.get("session") or {}
     if not sess.get("exists") or not sess.get("access_len"):
         out.append(_check("session token", FAIL, "missing or empty",
@@ -161,7 +171,7 @@ def gather_snapshot(core) -> dict:
             catalog["model_count"] = 0
 
     return {
-        "ports": dict(core.PORTS),
+        "ports": dict(core.active_ports() if hasattr(core, "active_ports") else core.PORTS),
         "ports_up": st.get("ports") or {},
         "optional_ports": dict(core.OPTIONAL_PORTS),
         "optional_ports_up": st.get("optional_ports") or {},
@@ -182,8 +192,23 @@ def gather_snapshot(core) -> dict:
         "tools": {"python": bool(sys.executable),
                   "node": bool(shutil.which("node")),
                   "powershell": bool(shutil.which("powershell"))},
+        "upstreams": _upstreams_snapshot(core),
         "platform": sys.platform,
     }
+
+
+def _upstreams_snapshot(core) -> list[dict]:
+    try:
+        from . import upstreams as _up
+        lines = _up.enabled()
+    except Exception:
+        return []
+    home = Path(core.HOME) if hasattr(core, "HOME") else Path.home()
+    return [{"name": u.name, "label": u.label, "port": u.port, "endpoint": u.endpoint,
+             "session_name": u.session_name,
+             "session_exists": (home / u.session_name).exists(),
+             "up": bool(core.port_up(u.port)) if hasattr(core, "port_up") else False}
+            for u in lines]
 
 
 def run(core) -> dict:

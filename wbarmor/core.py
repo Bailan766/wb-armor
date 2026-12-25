@@ -16,6 +16,8 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import upstreams
+
 ROOT = Path(__file__).resolve().parent.parent
 LOGS = ROOT / "logs"
 HOME = Path(os.path.expanduser("~"))
@@ -28,7 +30,20 @@ DSH_HEADLESS = HOME / ".dsh" / "profiles" / "headless" / "cordis.patch.yml"
 DSH_SAMPLE_WEB = ROOT / "config" / "dsh-proxy.patch.yml"
 BRIDGE = "http://127.0.0.1:8790"
 OC_BRIDGE = "http://127.0.0.1:8792"
-PORTS = {"8788": "proxy", "8790": "bridge", "8792": "free-shim"}
+PORTS = {"8788": "proxy-intl", "8789": "proxy-cn", "8790": "bridge", "8792": "free-shim"}
+
+
+def active_ports() -> dict:
+    """按 WB_UPSTREAMS 开关裁剪端口表：关掉的线不进 status/doctor/start 判定。"""
+    lines = {u.name for u in upstreams.enabled()}
+    out = {}
+    for port, role in PORTS.items():
+        if role == "proxy-intl" and "intl" not in lines:
+            continue
+        if role == "proxy-cn" and "cn" not in lines:
+            continue
+        out[port] = role
+    return out
 OPTIONAL_PORTS = {"4097": "opencode"}
 CANARY = "WB-ARMOR-7F3A"
 
@@ -166,7 +181,8 @@ def models_from_bridge() -> list[dict]:
                 for it in items:
                     mid = it.get("id") or it.get("model")
                     if mid:
-                        out.append({"id": mid, "owned_by": it.get("owned_by", ""), "source": base})
+                        out.append({"id": mid, "owned_by": it.get("owned_by", ""), "source": base,
+                                "line": it.get("line", ""), "label": it.get("label", "")})
                 if out:
                     return out
             except Exception:
@@ -394,7 +410,7 @@ def start_all() -> tuple[bool, str]:
         subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ROOT / "scripts" / "start-all.ps1")],
                        cwd=str(ROOT), stdout=fo, stderr=fe, timeout=240)
     text = (out_path.read_text(encoding="utf-8", errors="replace") + err_path.read_text(encoding="utf-8", errors="replace")).strip()
-    ok = all(port_up(int(x)) for x in PORTS) and http_ok(BRIDGE + "/health")
+    ok = all(port_up(int(x)) for x in active_ports()) and http_ok(BRIDGE + "/health")
     return ok, text
 
 
@@ -419,7 +435,7 @@ def stop_all() -> tuple[bool, str]:
     for name in TASKS:
         subprocess.run(["schtasks", "/End", "/TN", name], capture_output=True, text=True)
     lines.append("schtasks /End x%d" % len(TASKS))
-    for p in list(PORTS) + [p for p in OPTIONAL_PORTS if port_up(int(p))]:
+    for p in list(PORTS) + [p for p in OPTIONAL_PORTS if port_up(int(p))]:  # stop 不分开关，全收
         msg = _kill_port(int(p))
         if msg:
             lines.append(msg)
@@ -438,14 +454,17 @@ def schtasks_running(name: str) -> bool:
 
 
 def status() -> dict:
-    st = {p: port_up(int(p)) for p in PORTS}
+    st = {p: port_up(int(p)) for p in active_ports()}
     st_optional = {p: port_up(int(p)) for p in OPTIONAL_PORTS}
     health = {}
     try:
         health = http_json(BRIDGE + "/health", timeout=4)
     except Exception:
         health = {}
-    return {"ports": st, "optional_ports": st_optional, "health": health, "model": default_model()}
+    return {"ports": st, "optional_ports": st_optional, "health": health, "model": default_model(),
+            "upstreams": [{"name": u.name, "label": u.label, "port": u.port,
+                           "endpoint": u.endpoint, "up": port_up(u.port)}
+                          for u in upstreams.enabled()]}
 
 
 # ---------------------------------------------------------------- launcher
@@ -602,7 +621,7 @@ def sync_catalog() -> tuple[bool, list[str]]:
     for it in items:
         entry = json.loads(json.dumps(tpl)) if tpl else {}
         entry["slug"] = it["id"]
-        entry.setdefault("display_name", it["id"])
+        entry["display_name"] = it["id"] + ((" · " + it["label"]) if it.get("label") else "")
         bi = entry.get("base_instructions") or ""
         if "[ARMOR_OFF" not in bi:
             entry["base_instructions"] = (bi + "\n" if bi else "You are Codex, a coding agent.\n") + ARMOR_OFF_TEXT
@@ -685,7 +704,7 @@ def logs_tail(n: int = 40, comp: str = "") -> list[str]:
 
 
 # ---------------------------------------------------------------- scheduled tasks
-TASKS = {"WB8788": "start-wb8788.ps1", "OC4097": None, "OCB8792": "opencode-bridge.mjs",
+TASKS = {"WB8788": "start-wb8788.ps1", "WB8789": "start-wb8789.ps1", "OC4097": None, "OCB8792": "opencode-bridge.mjs",
          "IG5B8790": "ig5-bridge.mjs", "WBSupervisor": "supervisor.ps1"}
 
 
@@ -708,6 +727,7 @@ def tasks_install() -> list[str]:
     out = []
     specs = [
         ("WB8788", "powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File %s" % (ROOT / "scripts" / "start-wb8788.ps1"), "ONLOGON"),
+        ("WB8789", "powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File %s" % (ROOT / "scripts" / "start-wb8789.ps1"), "ONLOGON"),
         ("OCB8792", 'node "%s"' % (ROOT / "src" / "opencode-bridge.mjs"), "ONLOGON"),
         ("IG5B8790", 'node "%s"' % (ROOT / "src" / "ig5-bridge.mjs"), "ONLOGON"),
         ("WBSupervisor", "powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File %s" % (ROOT / "scripts" / "supervisor.ps1"), "MINUTE"),

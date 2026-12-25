@@ -7,7 +7,7 @@ WorkBuddy / CodeBuddy 本地反代 + 破甲 + 多源路由，供 Codex 与 DeepS
 
 ```powershell
 cd "C:\Users\Administrator\Desktop\wb 一键破甲反代"
-python -m wbarmor start          # 8788 → 4097 → 8792 → 8790
+python -m wbarmor start          # 8788 国际 + 8789 国内 → 4097 → 8792 → 8790
 python -m wbarmor deploy-codex   # ~/.codex/config.toml + 绝对路径 catalog
 python -m wbarmor deploy-dsh     # 只写 config\dsh-wb.patch.yml，不碰 ~/.dsh/profiles
 dsh --profile web --patch .\config\dsh-wb.patch.yml   # 叠加破甲段与 8790 路由
@@ -26,7 +26,7 @@ gui\app.py          Tk 控制台（5 个按钮 + 「更多」菜单）
 scripts\            start-all / supervisor / bootstrap / launch-app / open-codex / patch-armor / logs / start-wb8788
 lib\                log.mjs（Node JSONL）、wlog.ps1（PowerShell JSONL）
 src\                ig5-bridge.mjs（8790）、opencode-bridge.mjs（8792）
-gw\workbuddy2api\   反代源码（8788）
+gw\workbuddy2api\   反代源码（8788 国际 / 8789 国内双实例）
 vendor\             IG5 载荷（flash / full / lazy）
 config\             catalog 样本、dsh-wb.patch.yml（deploy-dsh 生成）
 attic\              归档：一次性 _patch_/_sync_ 脚本、旧 repair/fix-window/start-proxy
@@ -36,13 +36,15 @@ attic\              归档：一次性 _patch_/_sync_ 脚本、旧 repair/fix-wi
 
 | 命令 | 作用 |
 |---|---|
-| `status` | 三端口（8788/8790/8792）+ `/health`；可选 4097 单列 |
+| `status` | 端口（8788/8789/8790/8792）+ `/health`（含双线计数）；可选 4097 单列 |
 | `start` / `stop` | 起/停全链路（`stop` 连可选的 4097 一起收） |
 | `deploy [all\|codex\|dsh]` | 生成 Codex config 与 `config\dsh-wb.patch.yml` |
 | `open codex\|dsh [--profile P]` | 启动客户端；`desktop` 走应用本体 |
 | `logs [--tail N] [--comp NAME]` | 合并查看 JSONL 日志 |
 
 其余低频动作（token / inject / models / armor / probe / payload / tasks / token-browser / sync-catalog / doctor）统一挂在 `python -m wbarmor adv <cmd>` 下，一级命令面不再增长。
+
+双线：国际版（8788，`~/.workbuddy-ai-session.json`）与国内版（8789，`~/.codebuddy-session.json`）同时反代，`WB_UPSTREAMS=intl|cn|both` 开关（默认 both，GUI 端口框里也可勾选，重启生效）。模型列表双线合并，国内模型 id 带 `cn/` 前缀（如 `cn/deepseek-v4.1-flash`），裸 id 走国际线兼容旧配置；一条线没登录只在 doctor 里 warn，不拖垮另一条。
 
 链路不对劲先自检：`python -m wbarmor adv doctor` 一次查端口、bridge health、token 剩余天数、catalog、payload 与工具链，每项失败都带修复命令；`--json` 出机器可读报告，`--strict` 让 warn 也返回非零退出码（挂计划任务/脚本用）。
 
