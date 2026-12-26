@@ -52,7 +52,7 @@ jobs:
           print("payload ok")
           '@
           pip install --quiet pyinstaller
-          pyinstaller --noconfirm --onefile --windowed --name "wb-armor-${{ inputs.tag || 'v1.3.0' }}" --add-data "tools/packaging/payload.zip;." --distpath dist --workpath build --specpath build tools/packaging/launcher.py
+          pyinstaller --noconfirm --onefile --windowed --name "wb-armor-${{ inputs.tag || 'v1.3.0' }}" --add-data "$PWD/tools/packaging/payload.zip;." --distpath dist --workpath build --specpath build tools/packaging/launcher.py
           Get-ChildItem dist
       - name: Smoke test exe (extract only)
         shell: pwsh
