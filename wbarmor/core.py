@@ -16,7 +16,7 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import upstreams
+from . import preferences, upstreams
 
 ROOT = Path(__file__).resolve().parent.parent
 LOGS = ROOT / "logs"
@@ -28,9 +28,17 @@ CODEX_SAMPLE = ROOT / "config" / "ig5-model-catalog.sample.json"
 DSH_WEB = HOME / ".dsh" / "profiles" / "web" / "cordis.patch.yml"
 DSH_HEADLESS = HOME / ".dsh" / "profiles" / "headless" / "cordis.patch.yml"
 DSH_SAMPLE_WEB = ROOT / "config" / "dsh-proxy.patch.yml"
-BRIDGE = "http://127.0.0.1:8790"
+_ui_settings = preferences.load()
+try:
+    _api_port = preferences.port(os.environ.get('IG5_PORT', _ui_settings['api_port']))
+except ValueError:
+    _api_port = 8790
+BRIDGE = "http://127.0.0.1:%d" % _api_port
+if preferences.FILE.exists():
+    os.environ.setdefault('IG5_PORT', str(_api_port))
+    os.environ.setdefault('WB_UPSTREAMS', _ui_settings['upstreams'])
 OC_BRIDGE = "http://127.0.0.1:8792"
-PORTS = {"8788": "proxy-intl", "8789": "proxy-cn", "8790": "bridge", "8792": "free-shim"}
+PORTS = {"8788": "proxy-intl", "8789": "proxy-cn", str(_api_port): "bridge", "8792": "free-shim"}
 
 
 def active_ports() -> dict:
@@ -211,29 +219,66 @@ def set_default_model(model: str) -> tuple[bool, str]:
 
 
 # ---------------------------------------------------------------- deploy: codex
-def deploy_codex(dry: bool = False) -> list[str]:
-    logs: list[str] = []
-    CODEX_CFG.parent.mkdir(parents=True, exist_ok=True)
-    text = CODEX_CFG.read_text(encoding="utf-8") if CODEX_CFG.exists() else ""
-    if not re.search(r'(?m)^model_provider\s*=', text):
-        text = 'model_provider = "ig5"\n' + text
-    if not re.search(r'(?m)^model\s*=', text):
-        text = text.replace('model_provider = "ig5"\n', 'model_provider = "ig5"\nmodel = "deepseek-v4.1-flash"\n', 1)
-    cat_line = 'model_catalog_json = "%s"' % str(CODEX_CAT).replace("\\", "/")
-    if re.search(r"(?m)^model_catalog_json\s*=", text):
-        text = re.sub(r"(?m)^model_catalog_json\s*=.*$", cat_line, text, count=1)
+def _toml_set_fields(text: str, fields: dict, table: str | None = None) -> str:
+    """Update specified root/table fields while retaining unrelated settings."""
+    headers = list(re.finditer(r'(?m)^[ \t]*(\[[^\n]+?\])[ \t]*(?:#.*)?$', text))
+    if table is None:
+        start, end = 0, headers[0].start() if headers else len(text)
     else:
-        text = text.replace('model = "', cat_line + '\nmodel = "', 1) if '\nmodel = "' in text else text + "\n" + cat_line + "\n"
-    if "[model_providers.ig5]" not in text:
-        text = text.rstrip() + (
-            '\n\n[model_providers.ig5]\nname = "IG5 Bridge (local)"\n'
-            'base_url = "http://127.0.0.1:8790/v1"\nwire_api = "responses"\n'
-            'requires_openai_auth = false\nexperimental_bearer_token = "sk-local-ig5"\n'
-        )
+        hit = next((i for i, h in enumerate(headers) if h.group(1) == f'[{table}]'), None)
+        if hit is None:
+            return text.rstrip() + '\n\n[' + table + ']\n' + ''.join(
+                f'{key} = {json.dumps(value, ensure_ascii=False)}\n' for key, value in fields.items())
+        start = headers[hit].end()
+        end = headers[hit + 1].start() if hit + 1 < len(headers) else len(text)
+    body = text[start:end]
+    for key, value in fields.items():
+        line = f'{key} = {json.dumps(value, ensure_ascii=False)}'
+        pattern = r'(?m)^' + re.escape(key) + r'\s*=.*$'
+        if re.search(pattern, body):
+            body = re.sub(pattern, lambda _: line, body, count=1)
+        else:
+            body = body.rstrip() + '\n' + line + '\n'
+    return text[:start] + body.rstrip() + '\n\n' + text[end:]
+
+
+def deploy_codex(dry: bool = False, *, model: str | None = None,
+                 base_url: str | None = None, api_key: str | None = None) -> list[str]:
+    logs: list[str] = []
+    provider = 'wb2api' if base_url else 'ig5'
+    selected_model = model or default_model() or 'deepseek-v4.1-flash'
+    text = CODEX_CFG.read_text(encoding="utf-8") if CODEX_CFG.exists() else ""
+    text = _toml_set_fields(text, {
+        'model_provider': provider, 'model': selected_model,
+        'model_catalog_json': str(CODEX_CAT).replace('\\', '/'),
+    })
+    text = _toml_set_fields(text, {'name': 'WB2API (local)' if base_url else 'IG5 Bridge (local)',
+                                 'base_url': base_url or BRIDGE + '/v1',
+                                 'wire_api': 'responses', 'requires_openai_auth': False,
+                                 'experimental_bearer_token': api_key or 'sk-local-ig5'}, 'model_providers.' + provider)
+    try:
+        import tomllib
+    except ImportError:
+        pass
+    else:
+        tomllib.loads(text)
     if not dry:
+        CODEX_CFG.parent.mkdir(parents=True, exist_ok=True)
         CODEX_CFG.write_text(text, encoding="utf-8")
-    logs.append("config.toml: provider=ig5 model=%s" % (default_model() or "deepseek-v4.1-flash"))
+    logs.append("config.toml: provider=%s model=%s" % (provider, selected_model))
     logs.append("model_catalog_json=%s (absolute)" % str(CODEX_CAT).replace("\\", "/"))
+    if dry:
+        return logs
+    if base_url:
+        # Keep the actual external model ID, including global:, in the Codex catalog.
+        template = json.loads(CODEX_SAMPLE.read_text(encoding='utf-8')) if CODEX_SAMPLE.exists() else {}
+        entries = template.get('models') or []
+        entry = dict(entries[0]) if entries else {}
+        entry.update(slug=selected_model, display_name=selected_model,
+                     base_instructions='You are a helpful coding assistant.')
+        CODEX_CAT.write_text(json.dumps({'models': [entry]}, ensure_ascii=False, indent=2), encoding='utf-8')
+        logs.append('catalog: selected WB2API model')
+        return logs
     if not CODEX_CAT.exists() and CODEX_SAMPLE.exists():
         CODEX_CAT.write_text(CODEX_SAMPLE.read_text(encoding="utf-8"), encoding="utf-8")
         logs.append("catalog: created from sample")
@@ -359,7 +404,9 @@ def _ensure_dsh_key() -> str:
 DSH_PATCH = ROOT / "config" / "dsh-wb.patch.yml"
 
 
-def deploy_dsh(headless: bool = False, dry: bool = False) -> list[str]:
+def deploy_dsh(headless: bool = False, dry: bool = False, *, model: str | None = None,
+               persist_key: bool = True, base_url: str | None = None,
+               api_key: str | None = None) -> list[str]:
     """只生成仓库内的 patch 覆盖层，不再写 ~/.dsh/profiles。
 
     desktop 归 Electron 独占（`dsh --profile desktop` 被 CLI 直接拒绝），手改 profile
@@ -369,14 +416,20 @@ def deploy_dsh(headless: bool = False, dry: bool = False) -> list[str]:
     out: list[str] = []
     insert_ok = (HOME / ".dsh" / "profiles" / "web" / "node_modules" / "dsh-infinite-gen-5").exists()
     body = _dsh_yaml(armor=True, insert=insert_ok)
-    if DSH_PATCH.exists():
+    body = body.replace('http://127.0.0.1:8790/v1', json.dumps(base_url) if base_url else BRIDGE + '/v1')
+    if api_key:
+        body = body.replace('apiKey: sk-local-ig5', 'apiKey: ' + json.dumps(api_key))
+    if model:
+        body = body.replace('deepseek-v4.1-flash', model)
+    if DSH_PATCH.exists() and not dry:
         bak = DSH_PATCH.with_suffix(".yml.bak")
         bak.write_text(DSH_PATCH.read_text(encoding="utf-8"), encoding="utf-8")
         out.append("backup %s" % bak.name)
     if not dry:
         DSH_PATCH.parent.mkdir(parents=True, exist_ok=True)
         DSH_PATCH.write_text(body, encoding="utf-8")
-        out.append(_ensure_dsh_key())
+        if persist_key:
+            out.append(_ensure_dsh_key())
     rel = DSH_PATCH.relative_to(ROOT)
     out.append("%s %s (canary=%s, insert=%s)" % ("wrote" if not dry else "would write", rel, CANARY in body, insert_ok))
     out.append("use: dsh --profile web --patch %s" % rel)

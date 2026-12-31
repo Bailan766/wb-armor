@@ -35,12 +35,11 @@ function routeModel(model) {
 // fileURLToPath 才能正确处理中文/空格/盘符；URL.pathname 会给出 %E4%.. 百分号编码路径
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const VENDOR = path.join(HERE, '..', 'vendor', 'dsh-infinite-gen-5', 'infinite-gen-5.1-flash.md');
-const LEGACY = 'C:/Users/Administrator/Desktop/dsh-infinite-gen-5-main/prompts/infinite-gen-5.1-flash.md';
 function resolvePayload() {
-  for (const p of [process.env.IG5_PAYLOAD, VENDOR, LEGACY]) {
+  for (const p of [process.env.IG5_PAYLOAD, VENDOR]) {
     if (p && fs.existsSync(p)) return p;
   }
-  throw new Error('no payload found (IG5_PAYLOAD / vendor / legacy default): ' + VENDOR);
+  throw new Error('no payload found (IG5_PAYLOAD / vendor): ' + VENDOR);
 }
 const PAYLOAD_PATH = resolvePayload();
 const PAYLOAD = fs.readFileSync(PAYLOAD_PATH, 'utf8');
@@ -197,19 +196,37 @@ const server = http.createServer(async (req, res) => {
             if (passthrough) {
               res.writeHead(200, { ...CORS, 'content-type': 'text/event-stream', 'cache-control': 'no-cache', 'x-ig5-rid': rid });
               note(req, 200);
-              res.write(s0);
-              let tail = s0.slice(-96), broke = null;
+              const decoder = new TextDecoder();
+              let pending = '', terminal = false, tail = '', broke = null;
+              const track = (chunk) => {
+                const decoded = decoder.decode(chunk, { stream: true });
+                tail = (tail + decoded).slice(-96);
+                pending += decoded;
+                const frames = pending.split(/\r?\n\r?\n/);
+                pending = frames.pop();
+                for (const frame of frames) {
+                  const lines = frame.split(/\r?\n/);
+                  if (lines.some((line) => /^event:\s*error\s*$/.test(line))) terminal = true;
+                  const data = lines.filter((line) => line.startsWith('data:'))
+                    .map((line) => line.slice(5).trimStart()).join('\n');
+                  try {
+                    const event = JSON.parse(data);
+                    if (['response.completed', 'response.failed', 'response.incomplete', 'error'].includes(event.type)) terminal = true;
+                  } catch { }
+                }
+              };
+              res.write(Buffer.from(first.value));
+              track(first.value);
               try {
                 for (;;) {
                   const n = await reader.read();
                   if (n.done) break;
                   res.write(Buffer.from(n.value));
-                  tail = (tail + Buffer.from(n.value).toString('utf8')).slice(-96);
+                  track(n.value);
                 }
               } catch (e) {
                 broke = e;
               }
-              const terminal = tail.includes('response.completed') || tail.includes('response.failed') || tail.includes('response.incomplete');
               if (broke || !terminal) {
                 // 半条流：头部已发，只能补终止事件；绝不能落到下面的合成分支（二次 writeHead）
                 log.error('responses.stream.incomplete', { rid, broke: String((broke && broke.message) || broke || ''), tail: tail.slice(-80) });

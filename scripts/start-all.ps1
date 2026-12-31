@@ -1,4 +1,4 @@
-# start-all.ps1 - bring up 8788 (intl proxy) + 8789 (cn proxy) -> 4097 -> 8792 -> 8790 (IG5 bridge)
+﻿# start-all.ps1 - bring up 8788 (intl proxy) + 8789 (cn proxy) -> 4097 -> 8792 -> 8790 (IG5 bridge)
 # WB_UPSTREAMS=intl|cn|both（默认 both）控制起哪条线
 # Every attempt writes JSONL into logs\launcher.log and per-service stdout/stderr into logs\<port>.out.log|.err.log
 
@@ -15,8 +15,17 @@ New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 . (Join-Path $R 'lib\wlog.ps1')
 Set-Location -LiteralPath $R
 
+# Public API port selected in the guided setup; internal service ports stay fixed.
+$ApiPort = 8790
+if ($env:IG5_PORT) { $ApiPort = [int]$env:IG5_PORT }
+if ($ApiPort -lt 1024 -or $ApiPort -gt 65535 -or $ApiPort -in @(4097,8788,8789,8792,9222)) {
+  Write-Host 'Invalid IG5_PORT'; exit 2
+}
+$env:IG5_PORT = [string]$ApiPort
+$upstreams = if ($env:WB_UPSTREAMS) { $env:WB_UPSTREAMS.ToLower() } else { 'both' }
+
 function Up([int]$p) { [bool](Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue) }
-function PortMap { (@(8788, 8789, 4097, 8792, 8790) | ForEach-Object { "" + $_ + "=" + [int](Up $_) }) -join ' ' }
+function PortMap { (@(8788, 8789, 4097, 8792, $ApiPort) | ForEach-Object { "" + $_ + "=" + [int](Up $_) }) -join ' ' }
 function OutLog([int]$p) { Join-Path $LogDir ("" + $p + ".out.log") }
 function ErrLog([int]$p) { Join-Path $LogDir ("" + $p + ".err.log") }
 
@@ -37,7 +46,7 @@ if (-not (Test-Path $PY)) {
 }
 
 # 8788 proxy
-if (-not (Up 8788) -and (Test-Path $PY)) {
+if ($upstreams -ne 'cn' -and -not (Up 8788) -and (Test-Path $PY)) {
   Start-Process -FilePath $PY -WindowStyle Hidden -WorkingDirectory (Join-Path $GW 'server') `
     -RedirectStandardOutput (OutLog 8788) -RedirectStandardError (ErrLog 8788) `
     -ArgumentList @(
@@ -99,17 +108,17 @@ if ($node -and -not (Up 8792)) {
     -ArgumentList (Q (Join-Path $R 'src\opencode-bridge.mjs'))
 }
 
-if ($node -and -not (Up 8790)) {
+if ($node -and -not (Up $ApiPort)) {
   $env:IG5_DEBUG = '1'
-  Start-Process -FilePath $node -WindowStyle Hidden -RedirectStandardOutput (OutLog 8790) -RedirectStandardError (ErrLog 8790) `
+  Start-Process -FilePath $node -WindowStyle Hidden -RedirectStandardOutput (OutLog $ApiPort) -RedirectStandardError (ErrLog $ApiPort) `
     -ArgumentList (Q (Join-Path $R 'src\ig5-bridge.mjs'))
 }
 Start-Sleep -Seconds 3
 Write-Log -Comp launcher -Level (if_ok (Up 8792)) -Msg 'start.8792' -Extra @{ up = [int](Up 8792) }
-Write-Log -Comp launcher -Level (if_ok (Up 8790)) -Msg 'start.8790' -Extra @{ up = [int](Up 8790) }
+Write-Log -Comp launcher -Level (if_ok (Up $ApiPort)) -Msg 'start.bridge' -Extra @{ port = $ApiPort; up = [int](Up $ApiPort) }
 
 # retry pass: a node service can die right after spawn (port busy / bad start); retry once and surface its stderr
-foreach ($spec in @(@{ p = 8792; f = 'src\opencode-bridge.mjs' }, @{ p = 8790; f = 'src\ig5-bridge.mjs' })) {
+foreach ($spec in @(@{ p = 8792; f = 'src\opencode-bridge.mjs' }, @{ p = $ApiPort; f = 'src\ig5-bridge.mjs' })) {
   $pp = [int]$spec.p
   if (-not (Up $pp) -and $node) {
     Write-Log -Comp launcher -Level warn -Msg 'retry' -Extra @{ port = $pp; file = $spec.f }
@@ -130,4 +139,4 @@ foreach ($spec in @(@{ p = 8792; f = 'src\opencode-bridge.mjs' }, @{ p = 8790; f
 
 $map = PortMap
 Write-Log -Comp launcher -Level (if_ok ($map -notmatch '=0')) -Msg 'start-all.done' -Extra @{ ports = $map }
-foreach ($p in 8788, 8789, 4097, 8792, 8790) { "port $p => " + (Up $p) }
+foreach ($p in 8788, 8789, 4097, 8792, $ApiPort) { "port $p => " + (Up $p) }

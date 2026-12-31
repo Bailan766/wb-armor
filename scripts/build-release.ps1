@@ -12,12 +12,24 @@ Write-Host "== build release $ver =="
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
-# 1) stage working tree (exclude VCS / venv / dist / caches)
-$xd = @('.git','dist','node_modules','.venv','__pycache__','logs')
-$xf = @('ig5-debug.log*', '*.log', 'wb-armor.exe')
-$args = @($Root, $stage, '/E', '/NFL', '/NDL', '/NJH', '/NJS', '/NP', '/XD') + $xd + @('/XF') + $xf
-& robocopy @args | Out-Null
-if ($LASTEXITCODE -ge 8) { throw "robocopy failed: $LASTEXITCODE" }
+# 1) stage source only; local browser profiles and client state are never released.
+$xd = @('.git','dist','build','node_modules','.venv','__pycache__','logs',
+        'browser-profile','.pytest_cache','.mypy_cache','.ruff_cache','.claude')
+$xf = @('ig5-debug.log*','*.log','*.jsonl','*.pyc','*.bak','*.backup','*.tmp','*.wbarmor-*.bak','wb-armor.exe',
+        '.env','.env.*','*session*.json','*device-token*.json','.payload','.wbarmor-ui.json*',
+        '.release-notes-*.md','dsh-wb.patch.yml','Thumbs.db','.DS_Store')
+$sourceDirs = @('wbarmor','gui','src','gw','scripts','lib','config','vendor','tests','dev','attic')
+foreach ($dir in $sourceDirs) {
+  $source = Join-Path $Root $dir
+  if (-not (Test-Path $source)) { continue }
+  $copyArgs = @($source, (Join-Path $stage $dir), '/E', '/NFL', '/NDL', '/NJH', '/NJS', '/NP', '/XJ', '/XD') + $xd + @('/XF') + $xf
+  & robocopy @copyArgs | Out-Null
+  if ($LASTEXITCODE -ge 8) { throw "robocopy failed for ${dir}: $LASTEXITCODE" }
+}
+foreach ($name in @('package.json','README.md','LICENSE','CREDITS.md','.gitignore','.gitmodules',
+                     '一键安装.cmd','一键打开Codex.cmd','启动.cmd')) {
+  Copy-Item -LiteralPath (Join-Path $Root $name) -Destination $stage
+}
 # 3) optional prebuilt launcher
 if (-not $SkipExe) {
   $exe = Join-Path $Root 'dist\wb-armor.exe'
@@ -36,18 +48,27 @@ $notesLines = @(
   'gui/ (tk console), config/ (catalog + dsh patch samples), dev/ (doctor, repair, fix-window, probe-tools), bin/ (optional exe).',
   '',
   'Install:',
-  '  1) unzip to any ASCII path',
-  '  2) requires Python 3.10+, Node 18+, opencode CLI',
-  '  3) first run: python -m wbarmor deploy-codex   (and deploy-dsh for DSH)',
+  '  1) unzip to your project directory',
+  '  2) run 一键安装.cmd to install dependencies and configure clients',
+  '  3) manual deploy: python -m wbarmor deploy codex (or deploy dsh for DSH)',
   '  4) start: 启动.cmd  (or python -m wbarmor start)',
   '',
-  'Fixes in 1.0.1:',
-  '  - launcher recursion + wrong paths (gui/selftest.py, start-all.ps1)',
-  '  - DSH headless profile was empty (401); added /v1/messages + Anthropic SSE fallback',
-  '  - free-tier session reuse caused 98k tokens per call -> new session per request',
-  '  - strip zero-width chars from model output',
-  '  - sync-models wrote UTF-8 BOM -> Python JSONDecodeError',
-  '  - scheduled tasks pointed at moved files (WB8788 / WBSupervisor / OCB8792 / IG5B8790)'
+  ('Fixes in ' + $ver + ':'),
+  '  - guided login, client selection, custom API port and backed-up deployment',
+  '  - read-only setup.ps1 -Check before any install or bootstrap',
+  '  - consistent package, Python, GUI and README versions',
+  '  - current deploy CLI commands and DSH patch-only documentation',
+  '  - pinned runtime and transitive dependencies, checked for Python 3.10 compatibility',
+  '  - removed machine-specific payload fallback and corrected rollback instructions',
+  '  - SSE terminal event tracking across chunks without false interrupted-stream errors',
+  '  - source-only release packaging excludes browser profiles, sessions and local config',
+  '',
+  'Validation:',
+  '  - 77 tests passed; pip check and real non-streaming Responses inference passed',
+  '  - Codex CLI end-to-end inference FAILED: upstream rejected client channel verification',
+  '  - API health and model listing success do not establish Codex compatibility',
+  '',
+  'This source package requires Python and Node.js. No standalone launcher EXE is included unless provided in bin/.'
 )
 $notesLines | Set-Content -Path $notes -Encoding utf8
 
@@ -58,7 +79,7 @@ $lines = foreach ($f in $files) {
   $h = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower()
   '{0}  {1}' -f $h, $f.FullName.Substring($stage.Length + 1).Replace('\', '/')
 }
-$lines | Set-Content -Path (Join-Path $stage 'MANIFEST.sha256') -Encoding ascii
+[IO.File]::WriteAllLines((Join-Path $stage 'MANIFEST.sha256'), [string[]]$lines, (New-Object System.Text.UTF8Encoding($false)))
 
 # 6) zip
 if (Test-Path $zip) { Remove-Item $zip -Force }

@@ -46,6 +46,45 @@ function Install-Winget([string]$Id, [string]$Label, [string]$Url) {
   return $true
 }
 
+if ($Check) {
+  Write-Host '== wb-armor setup plan (read-only) =='
+  $py = Find-Python
+  $node = Find-Node
+  if ($py) {
+    Write-Host "[skip] Python >=3.10: $py"
+  } else {
+    Write-Host '[run] Install Python 3.12 via winget (Python.Python.3.12)'
+  }
+  if ($node) {
+    Write-Host "[skip] Node >=18: $node"
+  } else {
+    Write-Host '[run] Install Node LTS via winget (OpenJS.NodeJS.LTS)'
+  }
+  Write-Host '[run] Bootstrap venv and reverse-proxy dependencies'
+  if ($py) {
+    # Suppress bytecode writes as well as all installer/bootstrap side effects.
+    $checkArgs = @('-B', '-m', 'wbarmor', 'adv', 'setup', '--check')
+    if ($SkipLogin) { $checkArgs += '--skip-login' }
+    if ($NoStart) { $checkArgs += '--no-start' }
+    & $py @checkArgs
+    exit $LASTEXITCODE
+  }
+  if ($SkipLogin) {
+    Write-Host '[skip] Browser login (--skip-login)'
+  } else {
+    Write-Host '[run] Browser login for enabled upstreams (skip existing sessions)'
+  }
+  Write-Host '[run] Generate Codex config and config/dsh-wb.patch.yml'
+  if ($NoStart) {
+    Write-Host '[skip] Start services (--no-start)'
+  } else {
+    Write-Host '[run] Start services'
+  }
+  Write-Host '[run] Doctor checks'
+  Write-Host '(-Check only displays the plan; no changes made)'
+  exit 0
+}
+
 $py = Find-Python
 if (-not $py) {
   Install-Winget 'Python.Python.3.12' 'Python 3.12' 'https://www.python.org/downloads/' | Out-Null
@@ -72,7 +111,6 @@ if (-not $node) {
 & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'scripts\bootstrap.ps1')
 
 $setupArgs = @('-m', 'wbarmor', 'adv', 'setup')
-if ($Check) { $setupArgs += '--check' }
 if ($SkipLogin) { $setupArgs += '--skip-login' }
 if ($NoStart) { $setupArgs += '--no-start' }
 & $py @setupArgs

@@ -1,4 +1,4 @@
-﻿param([switch]$NoFix)
+﻿param([switch]$NoFix, [switch]$NoDeploy)
 # One-click opener: repair config -> verify -> launch Codex (MSIX) -> check window
 $ErrorActionPreference = 'SilentlyContinue'
 $Root = Split-Path -Parent $PSScriptRoot
@@ -7,7 +7,7 @@ $AUMID = 'OpenAI.Codex_2p2nqsd0c76g0!App'
 
 # 1) repair model_catalog_json (must be absolute) + provider block
 $fix = Join-Path $Root 'scripts\fix-codex.ps1'
-if (Test-Path $fix) {
+if (-not $NoDeploy -and (Test-Path $fix)) {
   & powershell -NoProfile -ExecutionPolicy Bypass -File $fix | ForEach-Object { "  " + $_ }
 }
 

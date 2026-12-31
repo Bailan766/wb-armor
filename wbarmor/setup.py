@@ -42,7 +42,7 @@ def parse_version(text: str) -> tuple[int, ...]:
     return tuple(digits)
 
 
-def plan(snap: dict) -> list[dict]:
+def plan(snap: dict, *, skip_login: bool = False, no_start: bool = False) -> list[dict]:
     """snapshot -> 步骤列表。每步 {step, action: run|skip|warn, detail}。
 
     snap: {python: 版本元组|None, node: 版本元组|None,
@@ -73,7 +73,10 @@ def plan(snap: dict) -> list[dict]:
 
     sessions = snap.get("sessions") or {}
     for u in snap.get("lines") or upstreams.ALL:
-        if sessions.get(u.name):
+        if skip_login:
+            steps.append({"step": "login-%s" % u.name, "action": "skip",
+                          "detail": "跳过登录引导（--skip-login）"})
+        elif sessions.get(u.name):
             steps.append({"step": "login-%s" % u.name, "action": "skip",
                           "detail": "%s已登录（~/%s）" % (u.label, u.session_name)})
         else:
@@ -83,8 +86,9 @@ def plan(snap: dict) -> list[dict]:
 
     steps.append({"step": "deploy", "action": "run",
                   "detail": "生成 Codex 配置 + config/dsh-wb.patch.yml"})
-    steps.append({"step": "start", "action": "run",
-                  "detail": "启动双线反代 + 桥（8788/8789/8792/8790）"})
+    steps.append({"step": "start", "action": "skip" if no_start else "run",
+                  "detail": "跳过启动（--no-start）" if no_start else
+                            "启动双线反代 + 桥（8788/8789/8792/8790）"})
     steps.append({"step": "doctor", "action": "run", "detail": "全链路自检收尾"})
     return steps
 
@@ -116,7 +120,7 @@ def run(core, *, check_only: bool = False, skip_login: bool = False,
     ask/open_url 可注入（测试 stub / 非交互环境）。"""
     lines = upstreams.enabled()
     snap = snapshot(lines)
-    steps = plan(snap)
+    steps = plan(snap, skip_login=skip_login, no_start=no_start)
     out: list[str] = ["== wb-armor 一键安装 =="]
     for s in steps:
         out.append("[%s] %s: %s" % (s["action"], s["step"], s["detail"]))

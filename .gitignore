@@ -2,6 +2,9 @@
 .workbuddy-ai-session.json
 *.session.json
 .payload
+.wbarmor-ui.json
+.wbarmor-ui.json.tmp
+*.wbarmor-*.bak
 *.log
 logs/
 ig5-debug.log

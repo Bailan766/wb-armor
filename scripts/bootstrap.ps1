@@ -1,4 +1,4 @@
-param([switch]$Force)
+﻿param([switch]$Force)
 # bootstrap: prepare runtime deps on a fresh machine (venv for the reverse proxy, node/opencode check)
 $ErrorActionPreference = 'Continue'
 $Root = Split-Path -Parent $PSScriptRoot
@@ -20,11 +20,16 @@ if (-not $sysPy) { 'BOOTSTRAP fail: python not found in PATH (install Python 3.1
 if ($Force -or -not (Test-Path $PyExe)) {
   'BOOTSTRAP creating venv ...'
   & $sysPy -m venv $Venv 2>&1 | Select-Object -Last 3
-  if (-not (Test-Path $PyExe)) { "BOOTSTRAP fail: venv not created at $Venv"; exit 3 }
-  'BOOTSTRAP installing deps (fastapi uvicorn httpx[socks] requests) ...'
-  & $PyExe -m pip install -q --disable-pip-version-check -U pip 2>&1 | Select-Object -Last 2
-  & $PyExe -m pip install -q --disable-pip-version-check fastapi uvicorn "httpx[socks]" requests 2>&1 | Select-Object -Last 3
+  if ($LASTEXITCODE -ne 0 -or -not (Test-Path $PyExe)) { "BOOTSTRAP fail: venv not created at $Venv"; exit 3 }
 }
+
+$Lock = Join-Path $GW 'requirements.lock'
+if (-not (Test-Path $Lock)) { "BOOTSTRAP fail: dependency lock missing at $Lock"; exit 4 }
+'BOOTSTRAP installing locked runtime deps ...'
+& $PyExe -m pip install -q --disable-pip-version-check -r $Lock 2>&1 | Select-Object -Last 5
+if ($LASTEXITCODE -ne 0) { 'BOOTSTRAP fail: locked dependency install failed'; exit 4 }
+& $PyExe -m pip check 2>&1 | Select-Object -Last 5
+if ($LASTEXITCODE -ne 0) { 'BOOTSTRAP fail: dependency check failed'; exit 4 }
 
 $pyOk = $false
 if (Test-Path $PyExe) {

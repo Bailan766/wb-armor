@@ -1,373 +1,466 @@
-"""wb-armor 2.1 控制台。
-
-原则：每个按钮 = 一次 core 调用；后台线程执行；状态由定时器刷新；日志去重。
-"""
+"""A single guided entry: accounts -> destination -> start and connect."""
 from __future__ import annotations
 
-import os
 import queue
 import subprocess
 import sys
-import time
 import threading
 import tkinter as tk
+import webbrowser
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import messagebox, ttk
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from wbarmor import core, upstreams  # noqa: E402
+from wbarmor import __version__, core, preferences, wizard, wb2api
 
 
 class App(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
-        self.title("wb-armor 2.1")
-        self.geometry("1020x720")
-        self.minsize(900, 600)
-        self.q: queue.Queue = queue.Queue()
-        self.models: list[dict] = []
-        self._last_log = ""
-
-        self._build()
-        self.after(150, self._drain)
-        self.after(600, self.refresh_models)
-        self.after(900, self.refresh_payload)
-        self.after(300, self._tick)
-
-    # ------------------------------------------------------------ layout
-    def _build(self) -> None:
-        top = ttk.Frame(self, padding=(10, 8))
-        top.pack(fill="x")
-
-        # row 1: 只留 5 个高频动作，其余全部收进「更多」菜单
-        r1 = ttk.Frame(top)
-        r1.pack(fill="x", pady=2)
-        for text, w, cmd in (
-            ("▶ 启动", 10, self.do_start),
-            ("■ 停止", 10, self.do_stop),
-            ("刷新", 8, self.refresh_status),
-            ("打开 DSH", 10, lambda: self.bg(core.open_client, "dsh")),
-            ("日志", 8, self.open_logs),
-        ):
-            ttk.Button(r1, text=text, width=w, command=cmd).pack(side="left", padx=3)
-
-        mb = ttk.Menubutton(r1, text="更多 ▾", width=10)
-        m = tk.Menu(mb, tearoff=False)
-        m.add_command(label="部署 Codex", command=lambda: self.bg(core.deploy_codex))
-        m.add_command(label="部署 DSH（只生成 patch）", command=lambda: self.bg(core.deploy_dsh))
-        m.add_separator()
-        m.add_command(label="提 Token", command=self.do_token)
-        m.add_command(label="刷新 Token", command=self.do_refresh_token)
-        m.add_command(label="注入 Token", command=self.do_inject)
-        m.add_command(label="浏览器登录", command=self.do_browser_login)
-        m.add_command(label="抓取并注入", command=self.do_capture_token)
-        m.add_separator()
-        m.add_command(label="破甲 状态", command=lambda: self.bg(core.armor_status))
-        m.add_command(label="破甲 校验", command=lambda: self.bg(core.armor_verify))
-        m.add_command(label="破甲 Patch", command=lambda: self.bg(core.armor_patch))
-        m.add_command(label="破甲 恢复", command=lambda: self.bg(core.armor_restore))
-        m.add_separator()
-        m.add_command(label="打开 Codex", command=lambda: self.bg(core.open_client, "codex"))
-        m.add_command(label="同步模型目录", command=self.do_sync_catalog)
-        m.add_command(label="探活", command=lambda: self.bg(core.probe))
-        m.add_command(label="计划任务", command=lambda: self.bg(core.tasks_status))
-        mb["menu"] = m
-        mb.pack(side="left", padx=6)
-
-        # token entry
-        tok = ttk.Frame(top)
-        tok.pack(fill="x", pady=(6, 2))
-        ttk.Label(tok, text="deviceToken").pack(side="left")
-        self.token_var = tk.StringVar()
-        ttk.Entry(tok, textvariable=self.token_var, show="•").pack(side="left", fill="x", expand=True, padx=6)
-        ttk.Button(tok, text="清空", width=6, command=lambda: self.token_var.set("")).pack(side="left")
-
-        # payload entry
-        pl = ttk.Frame(top)
-        pl.pack(fill="x", pady=(2, 2))
-        ttk.Label(pl, text="载荷(.md)").pack(side="left")
-        self.payload_var = tk.StringVar()
-        ttk.Entry(pl, textvariable=self.payload_var).pack(side="left", fill="x", expand=True, padx=6)
-        ttk.Button(pl, text="浏览", width=6, command=self.pick_payload).pack(side="left", padx=2)
-        ttk.Button(pl, text="设为载荷", width=10, command=self.do_set_payload).pack(side="left")
-        ttk.Button(pl, text="用内置", width=8, command=self.do_reset_payload).pack(side="left", padx=4)
-        self.payload_state = ttk.Label(pl, text="", width=26)
-        self.payload_state.pack(side="left", padx=(8, 0))
-
-        # middle: ports + models
-        mid = ttk.Frame(self, padding=(10, 4))
-        mid.pack(fill="both", expand=False)
-
-        port_box = ttk.LabelFrame(mid, text="端口 / 双线", padding=6)
-        port_box.pack(side="left", fill="y")
-        # 双线开关：一行两个勾选，改完需重启服务生效（写 WB_UPSTREAMS 环境变量）
-        sw = ttk.Frame(port_box)
-        sw.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 4))
-        enabled_names = {u.name for u in upstreams.enabled()}
+        self.title(f"wb-armor {__version__}")
+        self.geometry('820x740')
+        self.minsize(760, 700)
+        self.configure(background='#f4f6fa')
+        self.settings = preferences.load()
+        self.rows = []
+        self.result = None
+        self.external_key = ''
+        self.available_models = []
+        self.busy = False
+        self.q = queue.Queue()
+        self.actions = []
         self.line_vars = {}
-        for u in upstreams.ALL:
-            var = tk.BooleanVar(value=u.name in enabled_names)
-            self.line_vars[u.name] = var
-            ttk.Checkbutton(sw, text="%s %d" % (u.label, u.port), variable=var,
-                            command=self.on_line_switch).pack(side="left", padx=2)
-        self.port_labels: dict[str, ttk.Label] = {}
-        for i, (p, role) in enumerate(core.PORTS.items(), start=1):
-            ttk.Label(port_box, text="%s %s" % (p, role), width=18).grid(row=i, column=0, sticky="w")
-            lb = ttk.Label(port_box, text="?", width=8)
-            lb.grid(row=i, column=1, sticky="w")
-            self.port_labels[p] = lb
+        self.picked = set()
+        self.events = []
+        self.log_window = None
+        self._style()
+        header = ttk.Frame(self, padding=(30, 20))
+        header.pack(fill='x')
+        ttk.Label(header, text='wb-armor', style='Brand.TLabel').pack(side='left')
+        self._button(header, '高级设置', self.open_advanced, side='right', style='Quiet.TButton')
+        self._button(header, '运行日志', self.open_logs, side='right', style='Quiet.TButton')
+        self.step = tk.StringVar(value='准备连接')
+        ttk.Label(self, textvariable=self.step, style='Muted.TLabel', padding=(32, 0)).pack(fill='x')
+        self.status = tk.StringVar(value='就绪')
+        ttk.Label(self, textvariable=self.status, style='Muted.TLabel', padding=(32, 12),
+                  wraplength=700).pack(side='bottom', fill='x')
+        self.page = ttk.Frame(self, padding=(30, 18))
+        self.page.pack(fill='both', expand=True)
+        self.protocol('WM_DELETE_WINDOW', self.close)
+        self.show_home()
+        self.after(100, self._drain)
 
-        model_box = ttk.LabelFrame(mid, text="模型（双击设为默认）", padding=6)
-        model_box.pack(side="left", fill="both", expand=True, padx=(10, 0))
-        self.model_list = tk.Listbox(model_box, height=8, activestyle="dotbox")
-        self.model_list.pack(side="left", fill="both", expand=True)
-        sb = ttk.Scrollbar(model_box, command=self.model_list.yview)
-        sb.pack(side="left", fill="y")
-        self.model_list.configure(yscrollcommand=sb.set)
-        self.model_list.bind("<Double-Button-1>", lambda _e: self.set_selected_model())
+    def _style(self):
+        style = ttk.Style(self)
+        style.theme_use('clam')
+        style.configure('.', font=('Microsoft YaHei UI', 10), background='#f4f6fa', foreground='#162338')
+        style.configure('TFrame', background='#f4f6fa')
+        style.configure('Card.TFrame', background='white')
+        style.configure('Card.TLabel', background='white')
+        style.configure('Title.TLabel', font=('Microsoft YaHei UI', 23, 'bold'))
+        style.configure('Brand.TLabel', font=('Microsoft YaHei UI', 14, 'bold'))
+        style.configure('Heading.TLabel', font=('Microsoft YaHei UI', 12, 'bold'), background='white')
+        style.configure('Muted.TLabel', foreground='#607086')
+        style.configure('Hint.TLabel', foreground='#607086', background='white')
+        style.configure('TButton', padding=(14, 9))
+        style.configure('Primary.TButton', background='#245cdd', foreground='white',
+                        font=('Microsoft YaHei UI', 11, 'bold'), padding=(24, 13))
+        style.map('Primary.TButton', background=[('disabled', '#a1b8eb'), ('active', '#174ac1')],
+                  foreground=[('disabled', 'white')])
+        style.configure('Quiet.TButton', padding=(10, 5))
+        style.configure('TCheckbutton', background='white', padding=5)
+        style.configure('TEntry', fieldbackground='white', padding=7)
+        style.configure('TCombobox', fieldbackground='white', padding=7)
 
-        side = ttk.Frame(model_box)
-        side.pack(side="left", fill="y", padx=(8, 0))
-        ttk.Button(side, text="刷新模型", width=11, command=self.refresh_models).pack(pady=2)
-        ttk.Button(side, text="设为默认", width=11, command=self.set_selected_model).pack(pady=2)
-        self.cur_model = ttk.Label(side, text="默认: ?", wraplength=150)
-        self.cur_model.pack(pady=(8, 0))
+    def _button(self, parent, text, command, *, side='left', style='TButton'):
+        button = ttk.Button(parent, text=text, command=command, style=style)
+        button.pack(side=side, padx=(0, 8), pady=4)
+        self.actions.append(button)
+        return button
 
-        # log
-        log_box = ttk.LabelFrame(self, text="输出", padding=6)
-        log_box.pack(fill="both", expand=True, padx=10, pady=(4, 8))
-        self.log = tk.Text(log_box, height=11, wrap="word", state="disabled")
-        self.log.pack(side="left", fill="both", expand=True)
-        lsb = ttk.Scrollbar(log_box, command=self.log.yview)
-        lsb.pack(side="left", fill="y")
-        self.log.configure(yscrollcommand=lsb.set)
+    def _clear(self, step):
+        for widget in self.page.winfo_children():
+            widget.destroy()
+        self.actions = [w for w in self.actions if w.winfo_exists()]
+        self.step.set(step)
 
-        self.status = tk.StringVar(value="就绪")
-        ttk.Label(self, textvariable=self.status, anchor="w", padding=(10, 2)).pack(fill="x")
+    def _title(self, title, subtitle):
+        ttk.Label(self.page, text=title, style='Title.TLabel').pack(anchor='w', pady=(0, 9))
+        ttk.Label(self.page, text=subtitle, style='Muted.TLabel', wraplength=700,
+                  justify='left').pack(anchor='w', pady=(0, 20))
 
-    # ------------------------------------------------------------ plumbing
-    def say(self, text: str) -> None:
-        self.q.put(("log", text))
+    def _card(self):
+        frame = ttk.Frame(self.page, style='Card.TFrame', padding=18)
+        frame.pack(fill='x', pady=(0, 12))
+        return frame
 
-    def _drain(self) -> None:
+    def show_home(self):
+        self._clear('准备连接')
+        self._title('WorkBuddy 国际版，一键接入',
+                    '读取已有授权，选择客户端，自动配置。国际版已登录时直接进入接入设置。')
+        card = self._card()
+        for title, body in (
+            ('1   检查登录', '已有登录直接用；缺少凭据时，打开浏览器登录后自动读取。'),
+            ('2   选择接入', '勾选 Codex、DeepSeek Harness 或两者，确认端口与模型。'),
+            ('3   自动部署', '启动反代，备份原配置，写入 API 地址和本地接入参数。'),
+        ):
+            ttk.Label(card, text=title, style='Heading.TLabel').pack(anchor='w', pady=(3, 5))
+            ttk.Label(card, text=body, style='Hint.TLabel', wraplength=640).pack(anchor='w', pady=(0, 15))
+        controls = ttk.Frame(self.page)
+        controls.pack(fill='x', pady=8)
+        self._button(controls, '一键启动反代', self.begin, style='Primary.TButton')
+        self._button(controls, '接入已有 WB2API', self.show_external)
+        ttk.Label(self.page, text='登录凭据留在本机；客户端配置写入前会自动备份。',
+                  style='Muted.TLabel').pack(anchor='w', pady=12)
+
+    def begin(self):
+        if self.settings.get('backend') == 'wb2api':
+            self.settings['model'] = preferences.DEFAULTS['model']
+        self.settings['backend'] = 'bundled'
+        self.settings['upstreams'] = 'intl'
+        self.external_key = ''
+        self.available_models = []
+        self.picked = {'intl'}
+        self.status.set('正在读取本机登录状态…')
+        self._job(wizard.accounts, self._after_accounts)
+
+    def _after_accounts(self, rows):
+        self.rows = rows
+        if any(row['name'] == 'intl' and row['ready'] for row in rows):
+            self.settings['upstreams'] = 'intl'
+            self.show_options()
+            self.status.set('已读取国际版授权，选好客户端后即可启动')
+        else:
+            self.show_accounts(rows)
+
+    def show_external(self):
+        self._clear('接入本机 WB2API')
+        self._title('连接你已有的 WB2API',
+                    '先启动 WB2API，在它的控制台授权 WorkBuddy 国际版。本向导读取实际模型并自动配置客户端。')
+        card = self._card()
+        ttk.Label(card, text='服务地址', style='Heading.TLabel').pack(anchor='w')
+        self.external_url = tk.StringVar(value=self.settings.get('base_url', preferences.DEFAULTS['base_url']))
+        ttk.Entry(card, textvariable=self.external_url, width=62).pack(fill='x', pady=(8, 18))
+        ttk.Label(card, text='API Key', style='Heading.TLabel').pack(anchor='w')
+        self.key_var = tk.StringVar(value=self.external_key)
+        ttk.Entry(card, textvariable=self.key_var, show='●', width=62).pack(fill='x', pady=(8, 12))
+        ttk.Label(card, text='使用“API 接入”页的 API Key；它与控制台管理密钥不同。',
+                  style='Hint.TLabel', wraplength=630).pack(anchor='w')
+        ttk.Label(card, text='密钥会写入你勾选客户端的本地配置，不写入偏好文件或运行记录。',
+                  style='Hint.TLabel', wraplength=630).pack(anchor='w', pady=(10, 0))
+        controls = ttk.Frame(self.page)
+        controls.pack(fill='x', pady=8)
+        self._button(controls, '连接并读取模型', self.load_external, style='Primary.TButton')
+        self._button(controls, '打开 WB2API 控制台', self.open_external_console)
+        self._button(controls, '返回', self.show_home)
+        self.status.set('支持本机 WB2API；默认端口 7863，也可填写你自己的端口')
+
+    def open_external_console(self):
+        try:
+            base = wb2api.base_url(self.external_url.get())
+        except ValueError as error:
+            self.status.set(str(error))
+            return
+        webbrowser.open(base.removesuffix('/v1') + '/')
+
+    def load_external(self):
+        try:
+            base = wb2api.base_url(self.external_url.get())
+        except ValueError as error:
+            self.status.set(str(error))
+            return
+        key = self.key_var.get().strip()
+        self.status.set('正在验证 API Key 并读取实际可用模型…')
+        self._job(lambda: (base, key, wb2api.models(base, key)), self._external_ready)
+
+    def _external_ready(self, value):
+        base, self.external_key, self.available_models = value
+        self.key_var.set('')
+        self.settings.update(backend='wb2api', base_url=base, upstreams='intl')
+        if self.settings['model'] not in self.available_models:
+            self.settings['model'] = self.available_models[0]
+        self.show_options()
+        self.status.set(f'已从 WB2API 读取 {len(self.available_models)} 个模型；优先列出 global: 国际版模型')
+
+    def show_accounts(self, rows, show_all=False):
+        self.rows = rows
+        self.show_all_accounts = show_all
+        if not self.picked:
+            ready = {r['name'] for r in rows if r['ready']}
+            wanted = {'intl', 'cn'} if self.settings['upstreams'] == 'both' else {self.settings['upstreams']}
+            self.picked = ready & wanted or ready or {'intl'}
+        self._clear('第 1 步 / 3 · 登录来源')
+        self._title('先确认从哪里接入', '已登录的来源会自动读取 Token。只需勾选你想使用的来源。')
+        self.line_vars = {}
+        for row in rows:
+            if not show_all and row['name'] != 'intl':
+                continue
+            card = self._card()
+            self.line_vars[row['name']] = tk.BooleanVar(value=row['name'] in self.picked)
+            ttk.Checkbutton(card, text='WorkBuddy 国际版' if row['name'] == 'intl' else 'CodeBuddy 国内版',
+                            variable=self.line_vars[row['name']]).pack(anchor='w')
+            detail = ('已就绪' if row['ready'] else '需要登录') + ' · ' + row['detail']
+            if row['account']:
+                detail += ' · ' + row['account']
+            ttk.Label(card, text=detail, style='Hint.TLabel', wraplength=630).pack(anchor='w', padx=5, pady=6)
+            self._button(card, '重新登录' if row['ready'] else '去登录，自动读取 Token',
+                         lambda name=row['name']: self.do_login(name), style='Quiet.TButton')
+        controls = ttk.Frame(self.page)
+        controls.pack(fill='x', pady=10)
+        self._button(controls, '下一步：选择客户端', self.choose_clients, style='Primary.TButton')
+        self._button(controls, '重新读取', self.refresh_accounts)
+        self._button(controls, '返回', self.show_home)
+        if not show_all:
+            self._button(controls, '其他登录来源', lambda: self.show_accounts(self.rows, show_all=True),
+                         style='Quiet.TButton')
+        ttk.Label(self.page, text='浏览器中的账号验证由你完成，登录成功后向导会自动继续。',
+                  style='Muted.TLabel').pack(anchor='w', pady=8)
+        self.status.set('选择已登录的来源后，点击下一步')
+
+    def _remember_lines(self):
+        self.picked = {name for name, var in self.line_vars.items() if var.get()}
+
+    def refresh_accounts(self):
+        self._remember_lines()
+        self._job(wizard.accounts, lambda rows: self.show_accounts(rows, show_all=self.show_all_accounts))
+
+    def do_login(self, name):
+        self._remember_lines()
+        self.picked.add(name)
+        self.status.set('正在准备登录，请在打开的浏览器中完成验证（最多等待 5 分钟）…')
+        self._job(lambda: wizard.login(name), self._after_login)
+
+    def _after_login(self, rows):
+        self.rows = rows
+        ready = {row['name'] for row in rows if row['ready']}
+        if self.picked and self.picked <= ready:
+            self.settings['upstreams'] = 'both' if len(self.picked) == 2 else next(iter(self.picked))
+            self.show_options()
+            self.status.set('授权成功，已自动进入客户端选择')
+        else:
+            self.show_accounts(rows, show_all=len(self.picked) > 1 or 'cn' in self.picked)
+
+    def choose_clients(self):
+        self._remember_lines()
+        ready = {r['name'] for r in self.rows if r['ready']}
+        if not self.picked or not self.picked <= ready:
+            self.status.set('请先登录所选来源，或取消勾选尚未登录的来源')
+            return
+        self.settings['upstreams'] = 'both' if len(self.picked) == 2 else next(iter(self.picked))
+        self.show_options()
+
+    def show_options(self):
+        external = self.settings.get('backend') == 'wb2api'
+        self._clear('第 2 步 / 3 · 接入设置')
+        self._title('把反代接到哪里？', '可以同时选择两个客户端。地址与本地接入参数会自动填入，无需手动复制。')
+        card = self._card()
+        self.client_vars = {}
+        for key, label in (('codex', 'Codex'), ('dsh', 'DeepSeek Harness')):
+            var = tk.BooleanVar(value=key in self.settings['clients'])
+            self.client_vars[key] = var
+            ttk.Checkbutton(card, text=label, variable=var).pack(anchor='w', pady=4)
+        ttk.Label(card, text='DeepSeek Harness 使用 web 配置 + 本次接入补丁打开。',
+                  style='Hint.TLabel').pack(anchor='w', padx=5, pady=7)
+        form = self._card()
+        if external:
+            ttk.Label(form, text='WB2API 地址', style='Card.TLabel').grid(row=0, column=0, sticky='w', padx=(0, 16), pady=5)
+            ttk.Label(form, text=self.settings['base_url'], style='Hint.TLabel').grid(row=0, column=1, columnspan=2, sticky='w')
+        else:
+            self._port_form(form)
+        ttk.Label(form, text='默认模型', style='Card.TLabel').grid(row=1, column=0, sticky='w', pady=10)
+        self.model_var = tk.StringVar(value=self.settings['model'])
+        self.model_entry = ttk.Combobox(form, textvariable=self.model_var,
+                                      values=self.available_models if external else wizard.model_choices(self.settings),
+                                      state='readonly' if external else 'normal', width=38)
+        self.model_entry.grid(row=1, column=1, columnspan=2, sticky='ew', pady=10)
+        self.url_var = tk.StringVar(value='将写入：' + self.settings['base_url'] if external else '')
+        if not external:
+            self.port_var.trace_add('write', self._preview_url)
+            self._preview_url()
+        ttk.Label(form, textvariable=self.url_var, style='Hint.TLabel').grid(row=2, column=0, columnspan=3, sticky='w', pady=8)
+        controls = ttk.Frame(self.page)
+        controls.pack(fill='x', pady=8)
+        self._button(controls, '保存并自动接入' if external else '启动并自动接入', self.connect, style='Primary.TButton')
+        self._button(controls, '上一步', self.show_external if external else lambda: self.show_accounts(self.rows))
+        self.status.set('确认后，将备份并更新勾选客户端的配置')
+
+    def _port_form(self, form):
+        ttk.Label(form, text='API 端口', style='Card.TLabel').grid(row=0, column=0, sticky='w', padx=(0, 16), pady=5)
+        self.port_var = tk.StringVar(value=str(self.settings['api_port']))
+        self.port_entry = ttk.Entry(form, textvariable=self.port_var, width=12)
+        self.port_entry.grid(row=0, column=1, sticky='w', pady=5)
+        ttk.Label(form, text='默认 8790，一般保持即可', style='Hint.TLabel').grid(row=0, column=2, padx=12)
+
+    def _preview_url(self, *_):
+        self.url_var.set(f'将写入：http://127.0.0.1:{self.port_var.get().strip()}/v1')
+
+    def connect(self):
+        settings = dict(self.settings, api_port=self.settings['api_port'] if self.settings.get('backend') == 'wb2api' else self.port_var.get(), model=self.model_var.get(),
+                        clients=[name for name, var in self.client_vars.items() if var.get()])
+        try:
+            settings = wizard.validate(settings, self.rows)
+        except (ValueError, wizard.FlowError) as error:
+            self.status.set(str(error))
+            return
+        self.settings = settings
+        self._clear('第 3 步 / 3 · 启动与部署')
+        self._title('正在为你接通', '启动成功后才会写入客户端配置。请保持窗口打开。')
+        self.progress_text = tk.StringVar(value='准备检查运行环境…')
+        card = self._card()
+        ttk.Label(card, textvariable=self.progress_text, style='Heading.TLabel', wraplength=630).pack(anchor='w', pady=16)
+        self.progress = ttk.Progressbar(card, mode='indeterminate', length=580)
+        self.progress.pack(fill='x', pady=12)
+        self.progress.start(15)
+        self._job(lambda: wizard.run(settings, lambda stage, detail: self.q.put(('progress', detail)), api_key=self.external_key),
+                  self.show_result, self.show_failure)
+
+    def show_result(self, result):
+        self.result = result
+        self._clear('连接已完成')
+        self._title('配置已写入，试一下连接', result['note'])
+        card = self._card()
+        ttk.Label(card, text='本地 API 地址', style='Hint.TLabel').pack(anchor='w')
+        entry = ttk.Entry(card, width=60)
+        entry.insert(0, result['base_url'])
+        entry.configure(state='readonly')
+        entry.pack(fill='x', pady=(8, 12))
+        labels = {'codex': 'Codex', 'dsh': 'DeepSeek Harness'}
+        ttk.Label(card, text='已接入：' + '、'.join(labels[c] for c in self.settings['clients']),
+                  style='Heading.TLabel').pack(anchor='w', pady=5)
+        ttk.Label(card, text='模型：' + self.settings['model'], style='Hint.TLabel').pack(anchor='w', pady=5)
+        ttk.Label(card, text='可测试真实模型回复，也可在本窗口撤销本次接入。', style='Hint.TLabel').pack(anchor='w', pady=5)
+        controls = ttk.Frame(self.page)
+        controls.pack(fill='x', pady=8)
+        for client in self.settings['clients']:
+            self._button(controls, '打开 ' + labels[client],
+                         lambda name=client: self._job(lambda: wizard.open_client(name, api_key=self.external_key or None), self._opened),
+                         style='Primary.TButton')
+        secondary = ttk.Frame(self.page)
+        secondary.pack(fill='x', pady=5)
+        self._button(secondary, '复制 API 地址', self.copy_url)
+        self._button(secondary, '测试连接', self.check_connection)
+        self._button(secondary, '撤销本次接入', self.undo_connection)
+        self._button(secondary, '调整接入设置', self.begin)
+        ttk.Label(self.page, text='“测试连接”会按所选客户端各发送一次短请求，消耗少量账号额度。',
+                  style='Muted.TLabel', wraplength=690).pack(anchor='w', pady=6)
+        for path in result['files']:
+            self.events.append('已写入：' + path)
+        for path in result['backups']:
+            self.events.append('备份：' + path)
+        self.status.set('配置已写入 · 真实模型回复尚待测试 · 服务在后台运行')
+
+    def check_connection(self):
+        self.status.set('正在测试所选客户端使用的 API 协议，请稍候…')
+        self._job(lambda: wizard.test_connection(self.result, self.external_key), self._opened)
+
+    def undo_connection(self):
+        if messagebox.askyesno('撤销本次接入', '恢复本次接入前的客户端配置？后台服务将保持运行。'):
+            self._job(lambda: wizard.restore_connection(self.result), self._undone)
+
+    def _undone(self, lines):
+        self.events.extend(lines)
+        self.result = None
+        self.settings = preferences.load()
+        self.show_home()
+        self.status.set(lines[0])
+
+    def copy_url(self):
+        self.clipboard_clear()
+        self.clipboard_append(self.result['base_url'])
+        self.status.set('API 地址已复制')
+
+    def _opened(self, lines):
+        self.events.extend(lines)
+        self.status.set('；'.join(lines))
+
+    def show_failure(self, error):
+        self._clear('接入尚未完成')
+        self._title('还有一步需要处理', str(error))
+        controls = ttk.Frame(self.page)
+        controls.pack(fill='x', pady=15)
+        self._button(controls, '返回设置后重试', self.show_options, style='Primary.TButton')
+        self._button(controls, '查看日志', self.open_logs)
+        self.status.set('请按提示处理后重试；失败不会显示为接入成功')
+
+    def _job(self, fn, on_ok, on_error=None):
+        if self.busy:
+            return
+        self.busy = True
+        for widget in self.actions:
+            if widget.winfo_exists():
+                widget.state(['disabled'])
+        def work():
+            try:
+                self.q.put(('success', (fn(), on_ok)))
+            except Exception as error:
+                message = str(error) if isinstance(error, (wizard.FlowError, ValueError)) else '操作未完成，请查看运行日志后重试。'
+                self.q.put(('failure', (message, on_error)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _drain(self):
         try:
             while True:
-                kind, payload = self.q.get_nowait()
-                if kind == "log":
-                    line = str(payload).rstrip()
-                    if line and line != self._last_log:
-                        self._last_log = line
-                        self.log.configure(state="normal")
-                        self.log.insert("end", line + "\n")
-                        self.log.see("end")
-                        self.log.configure(state="disabled")
-                elif kind == "status":
-                    self.status.set(str(payload))
-                elif kind == "models":
-                    self._fill_models(payload)
-                elif kind == "ports":
-                    for p, up in payload.items():
-                        lb = self.port_labels.get(p)
-                        if lb is not None:
-                            lb.configure(text="UP" if up else "DOWN", foreground="#0a7" if up else "#c33")
+                kind, value = self.q.get_nowait()
+                if kind == 'progress':
+                    self.events.append(value)
+                    self.status.set(value)
+                    if hasattr(self, 'progress_text'):
+                        self.progress_text.set(value)
+                    continue
+                self.busy = False
+                for widget in self.actions:
+                    if widget.winfo_exists():
+                        widget.state(['!disabled'])
+                if hasattr(self, 'progress') and self.progress.winfo_exists():
+                    self.progress.stop()
+                if kind == 'success':
+                    result, callback = value
+                    callback(result)
+                else:
+                    error, callback = value
+                    self.events.append(error)
+                    (callback or self.status.set)(error)
         except queue.Empty:
             pass
-        self.after(150, self._drain)
+        self.after(100, self._drain)
 
-    def bg(self, fn, *args) -> None:
-        def runner() -> None:
-            self.q.put(("status", "执行中…"))
-            try:
-                out = fn(*args)
-                for line in (out if isinstance(out, list) else [out]):
-                    if line is not None:
-                        self.q.put(("log", line))
-            except Exception as e:  # noqa: BLE001
-                self.q.put(("log", "ERROR: %s" % e))
-            finally:
-                self.q.put(("status", "就绪"))
-        threading.Thread(target=runner, daemon=True).start()
-
-    # ------------------------------------------------------------ status
-    def _tick(self) -> None:
-        self.refresh_status()
-        self.after(5000, self._tick)
-
-    def refresh_status(self) -> None:
-        def work():
-            try:
-                st = core.status()
-            except Exception as e:  # noqa: BLE001
-                return ["状态读取失败: %s" % e]
-            self.q.put(("ports", st["ports"]))
-            h = st.get("health") or {}
-            self.cur_model.configure(text="默认: %s" % (st.get("model") or "?"))
-            return ["ports=%s health=%s served=%s fallbacks=%s model=%s" % (
-                "".join("%s:%s " % (p, "1" if u else "0") for p, u in st["ports"].items()),
-                h.get("ok"), h.get("served"), h.get("fallbacks"), st.get("model") or "(unset)")]
-        self.bg(work)
-
-    def on_line_switch(self) -> None:
-        picked = [n for n, v in self.line_vars.items() if v.get()]
-        if not picked:  # 至少留一条
-            self.line_vars["intl"].set(True)
-            picked = ["intl"]
-        os.environ["WB_UPSTREAMS"] = "both" if len(picked) == 2 else picked[0]
-        self.say("双线开关 WB_UPSTREAMS=%s（点「停止」再「启动」生效）" % os.environ["WB_UPSTREAMS"])
-
-    def refresh_models(self) -> None:
-        def work():
-            items = core.models_from_bridge()
-            self.models = items
-            self.q.put(("models", items))
-            if not items:
-                return ["模型列表为空：先点「一键启动」，再点「刷新模型」"]
-            return ["模型 %d 个，默认 %s" % (len(items), core.default_model() or "(unset)")]
-        self.bg(work)
-
-    def _fill_models(self, items) -> None:
-        items = items or self.models
-        self.model_list.delete(0, "end")
-        cur = core.default_model()
-        for i, it in enumerate(items):
-            tag = {"intl": "[国际] ", "cn": "[国内] "}.get(it.get("line") or "", "")
-            self.model_list.insert("end", tag + it["id"])
-            if it["id"] == cur:
-                self.model_list.selection_clear(0, "end")
-                self.model_list.selection_set(i)
-                self.model_list.see(i)
-
-    def refresh_payload(self) -> None:
-        def work():
-            info = core.payload_info()
-            self.payload_var.set(info["active"])
-            self.payload_state.configure(text="%d bytes" % info["bytes"])
-            return ["载荷: %s (%d bytes)" % (info["active"], info["bytes"])]
-        self.bg(work)
-
-    # ------------------------------------------------------------ actions
-    def do_start(self) -> None:
-        def work():
-            ok, out = core.start_all()
-            return [ln for ln in out.strip().splitlines() if ln.strip()] + ["START %s" % ("OK" if ok else "FAIL")]
-        self.bg(work)
-
-    def do_stop(self) -> None:
-        def work():
-            _, out = core.stop_all()
-            return ([ln for ln in out.strip().splitlines() if ln.strip()] or ["stopped"]) + ["STOP done"]
-        self.bg(work)
-
-    def do_token(self) -> None:
-        def work():
-            s = core.session_info()
-            d = s.days_left()
-            return [
-                "session: %s (exists=%s)" % (s.path, s.exists),
-                "账号: %s  uid=%s" % (s.nickname or "(none)", s.uid or "(none)"),
-                "accessToken: len=%d %s" % (s.access_len, core.mask(s.access)),
-                "deviceToken: len=%d" % s.device_len,
-                "有效期: %s" % ("%.1f 天" % d if d is not None else "未知"),
-                "提示: deviceToken 为空时，把浏览器抓到的 token 粘到输入框再点「注入 Token」",
-            ]
-        self.bg(work)
-
-    def do_refresh_token(self) -> None:
-        def work():
-            ok, msg = core.refresh_token()
-            return ["refresh %s: %s" % ("OK" if ok else "FAIL", msg)]
-        self.bg(work)
-
-    def do_inject(self) -> None:
-        tok = self.token_var.get().strip()
-        if not tok:
-            messagebox.showwarning("注入 Token", "输入框为空：先抓 deviceToken 再粘进来")
+    def open_logs(self):
+        if self.log_window and self.log_window.winfo_exists():
+            self.log_window.lift()
             return
-        ok, msg = core.inject_device_token(tok)
-        self.say(("OK " if ok else "FAIL ") + msg)
-        if ok:
-            self.token_var.set("")
-        self.refresh_status()
+        self.log_window = tk.Toplevel(self)
+        self.log_window.title('运行日志')
+        self.log_window.geometry('800x460')
+        text = tk.Text(self.log_window, wrap='word', padx=12, pady=12, font=('Consolas', 10))
+        text.pack(fill='both', expand=True)
+        text.insert('end', '\n'.join(self.events) or '尚无运行记录。点击“一键启动反代”开始。')
+        text.configure(state='disabled')
+        self._job(lambda: core.logs_tail(40), lambda lines: self._show_log_lines(text, lines))
 
-    def do_browser_login(self) -> None:
-        def work():
-            return core.open_login_browser()
-        self.bg(work)
+    @staticmethod
+    def _show_log_lines(text, lines):
+        if text.winfo_exists():
+            text.configure(state='normal')
+            text.insert('end', '\n\n' + '\n'.join(lines))
+            text.configure(state='disabled')
 
-    def do_capture_token(self) -> None:
-        def work():
-            lines = []
-            if not core.cdp_ready(core.CDP_PORT):
-                lines += core.open_login_browser()
-                for _ in range(30):
-                    if core.cdp_ready(core.CDP_PORT):
-                        break
-                    time.sleep(1)
-            res = core.capture_tokens()
-            if not res.get("ok"):
-                lines.append("抓取失败: %s (%s)" % (res.get("reason") or "no token", res.get("href") or "?"))
-                return lines
-            lines.append("抓到 %d 条，origin=%s" % (res.get("count", 0), res.get("origin")))
-            for t in res.get("tokens", []):
-                v = t.get("value") or ""
-                lines.append("  [%s] %s:%s len=%d %s" % (t.get("kind"), t.get("storage"), t.get("key"), len(v), core.mask(v, 8)))
-            ok, saved = core.save_browser_tokens(res.get("tokens", []))
-            lines.append(("写入 session OK: " if ok else "写入失败: ") + "; ".join(saved))
-            if ok:
-                self.after(300, self.refresh_status)
-            return lines
-        self.bg(work)
+    def open_advanced(self):
+        subprocess.Popen([sys.executable, str(ROOT / 'gui/advanced.py')], cwd=str(ROOT))
+        self.status.set('已打开高级设置；日常接入使用“一键启动反代”即可')
 
-    def do_sync_catalog(self) -> None:
-        def work():
-            ok, lines = core.sync_catalog()
-            if ok:
-                self.after(200, self.refresh_models)
-            return lines
-        self.bg(work)
-
-    def pick_payload(self) -> None:
-        path = filedialog.askopenfilename(title="选择载荷 markdown", filetypes=[("Markdown", "*.md"), ("All", "*.*")])
-        if path:
-            self.payload_var.set(path)
-
-    def do_set_payload(self) -> None:
-        ok, msg = core.set_payload(self.payload_var.get().strip())
-        self.say(("OK " if ok else "FAIL ") + msg)
-        if ok:
-            self.refresh_payload()
-
-    def do_reset_payload(self) -> None:
-        ok, msg = core.reset_payload()
-        self.say(("OK " if ok else "FAIL ") + msg)
-        if ok:
-            self.refresh_payload()
-
-    def open_logs(self) -> None:
-        try:
-            subprocess.Popen(["explorer.exe", str(core.LOGS)])
-            self.say("打开 logs: %s" % core.LOGS)
-        except Exception as e:  # noqa: BLE001
-            self.say("打开 logs 失败: %s" % e)
-
-    def set_selected_model(self) -> None:
-        sel = self.model_list.curselection()
-        if not sel:
-            messagebox.showinfo("设为默认", "先在模型列表里点一个")
+    def close(self):
+        if self.busy:
+            messagebox.showinfo('正在处理', '当前任务尚未结束，请完成浏览器登录或等待当前步骤返回。')
             return
-        idx = sel[0]
-        model = self.models[idx]["id"] if idx < len(self.models) else self.model_list.get(idx).split("] ")[-1]
-        ok, msg = core.set_default_model(model)
-        self.say(("OK " if ok else "FAIL ") + msg)
-        self.cur_model.configure(text="默认: %s" % model)
+        self.destroy()
 
 
-def main() -> None:
+def main():
     App().mainloop()
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

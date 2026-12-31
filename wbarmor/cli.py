@@ -156,7 +156,7 @@ def cmd_token_browser(a) -> int:
     for line in core.open_login_browser():
         print(line)
     if not a.capture:
-        print("登录完成后重跑： python -m wbarmor token-browser --capture" + (" --inject" if a.inject else ""))
+        print("登录完成后重跑： python -m wbarmor adv token-browser --capture" + (" --inject" if a.inject else ""))
         return 0
     for _ in range(30):
         if core.cdp_ready(core.CDP_PORT):

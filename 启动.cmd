@@ -1,5 +1,5 @@
 @echo off
-rem wb-armor 2.0 - one click: start services (if needed) + open the control panel
+rem wb-armor - open guided setup; services start after user chooses clients
 setlocal
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\launch-app.ps1"
 if errorlevel 2 (
